@@ -1104,361 +1104,6 @@ const Sprites = (()=>{
     get civs(){return cache.civs;},get civNames(){return cache.civNames;}};
 })();
 
-// =====================================================================
-// 2. PARCHE DE LAS 20 MEJORAS DE JUGABILIDAD (Inyectar antes del Bootstrap)
-// =====================================================================
-(function applyGameplayImprovements(){
-  // #1: Sistema de Veteranos y Rangos (3, 7, 12 bajas)
-  Unit.prototype.addKill = function(){
-    this.kills = (this.kills||0) + 1;
-    const prevRank = this.rank || 0;
-    const newRank = this.kills >= 12 ? 3 : this.kills >= 7 ? 2 : this.kills >= 3 ? 1 : 0;
-    if(newRank > prevRank){
-      this.rank = newRank;
-      const bonusHp = Math.round(UNIT_INFO[this.type].hp * 0.15);
-      this.maxHp += bonusHp;
-      this.hp = Math.min(this.maxHp, this.hp + bonusHp);
-      this.dmg += 1;
-      if(this.game && this.owner === 'player'){
-        const names = ['','Veterano','Élite','Campeón'];
-        this.game.effects.push(new FloatingText(this.cx, this.cy - 14, '★ ' + names[newRank], '#ffd700'));
-      }
-    }
-  };
-
-  const origUnitDie = Unit.prototype.die;
-  Unit.prototype.die = function(from){
-    if(!this.dead && from && from instanceof Unit && !from.dead){
-      from.addKill();
-    }
-    origUnitDie.call(this, from);
-  };
-
-  // Insignia dorada de veterano sobre unidad
-  const origUnitRender = Unit.prototype.render;
-  Unit.prototype.render = function(ctx, cam){
-    origUnitRender.call(this, ctx, cam);
-    if(this.rank > 0 && !this.dead){
-      const s = cam.worldToScreen(this.x, this.y);
-      const ts = 32 * cam.zoom;
-      ctx.fillStyle = '#ffd700';
-      ctx.font = 'bold ' + Math.max(8, Math.round(9 * cam.zoom)) + 'px monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText('★'.repeat(this.rank), s.x + ts / 2, s.y - 6);
-    }
-  };
-
-  // #2 y #5 y #20: Triángulo táctico, números flotantes críticos y bonificaciones de terreno
-  const origAttackTarget = Unit.prototype.attackTarget;
-  Unit.prototype.attackTarget = function(t){
-    this.atkCooldown = 1 / this.atkSpd;
-    let dmg = Math.max(1, this.dmg - (t.armor || 0));
-    let isCrit = false;
-
-    if(this.owner === 'player'){
-      const techs = this.game.player.techs;
-      if(this.type === 'archer' && techs.rangedAttack) dmg += 2;
-      if((this.type === 'militia' || this.type === 'swordsman') && techs.infantryAttack) dmg += 2;
-    } else if(this.game.ai){
-      if(this.game.ai.difficulty === 'hard') dmg += 2;
-      else if(this.game.ai.difficulty === 'normal') dmg += 1;
-    }
-
-    // Triángulo táctico
-    if(this.type === 'cavalry' && t.type === 'archer'){ dmg *= 1.35; isCrit = true; }
-    else if(this.type === 'archer' && (t.type === 'militia' || t.type === 'swordsman')){ dmg *= 1.25; isCrit = true; }
-    else if((this.type === 'militia' || this.type === 'swordsman') && (t.type === 'cavalry' || t instanceof Building)){ dmg *= 1.25; isCrit = true; }
-
-    // #20: Cobertura en bosque (-15% daño a distancia)
-    if((this.type === 'archer' || this.type === 'tower') && t instanceof Unit){
-      const nearTree = this.game.resources.some(r => !r.dead && r.type === 'tree' && Utils.dist2(t.x, t.y, r.x, r.y) < 48*48);
-      if(nearTree) dmg *= 0.85;
-    }
-
-    dmg = Math.max(1, Math.round(dmg));
-    if(this.type === 'archer'){
-      this.game.spawnProjectile(this, t, dmg);
-      AudioManager.SFX.arrow();
-    } else {
-      const ang = Utils.angle(this.x, this.y, t.cx, t.cy);
-      this.game.spawnSlash(t.cx, t.cy, ang);
-      t.takeDamage(dmg, this);
-      this.game.spawnHitEffect(t.cx, t.cy);
-      if(isCrit){
-        this.game.spawnFloatingText(t.cx, t.cy - 12, '-' + dmg + '!', '#ffaa00');
-      } else {
-        this.game.spawnDamageNumber(t.cx, t.cy, dmg);
-      }
-      AudioManager.SFX.hit();
-    }
-    this.animFrame = 0;
-  };
-
-  // #3: Posturas de Combate ('aggressive' | 'defensive' | 'hold')
-  Unit.prototype.setStance = function(stance){
-    this.stance = stance;
-    if(stance === 'hold') this.order = 'hold';
-  };
-
-  // #4: Recoil visual en Catapulta
-  const origCatAttack = CatapultUnit.prototype.attackTarget;
-  CatapultUnit.prototype.attackTarget = function(t){
-    origCatAttack.call(this, t);
-    this.animFrame = 1;
-    this.recoilTimer = 0.6;
-  };
-
-  // #6: Prioridad de curación inteligente para Médicos (menor % HP)
-  MedicUnit.prototype.findWoundedAlly = function(range){
-    let best = null, lowestPct = 1.0;
-    const r2 = range * range;
-    for(const u of this.game.units){
-      if(u.dead || u.owner !== this.owner || u === this || u.hp >= u.maxHp) continue;
-      if(Utils.dist2(this.x, this.y, u.x, u.y) <= r2){
-        const pct = u.hp / u.maxHp;
-        if(pct < lowestPct){ lowestPct = pct; best = u; }
-      }
-    }
-    return best;
-  };
-
-  // #7 & #8: Granjas continuas + Reparación de edificios por aldeanos (consumiendo madera)
-  const origVillagerOrder = Unit.prototype.setOrder;
-  Unit.prototype.setOrder = function(order, targetOrPos){
-    if(this instanceof Villager && targetOrPos instanceof Building && targetOrPos.owner === this.owner){
-      if(targetOrPos.buildProgress < 1){
-        return origVillagerOrder.call(this, 'build', targetOrPos);
-      }
-      if(targetOrPos.hp < targetOrPos.maxHp){
-        this.repairTarget = targetOrPos;
-        this.target = targetOrPos;
-        this.order = 'repair';
-        return;
-      }
-      if(targetOrPos.type === 'farm'){
-        this.farmTarget = targetOrPos;
-        this.target = targetOrPos;
-        this.order = 'farm';
-        return;
-      }
-    }
-    return origVillagerOrder.call(this, order, targetOrPos);
-  };
-
-  const origUnitUpdate = Unit.prototype.update;
-  Unit.prototype.update = function(dt){
-    if(this.recoilTimer > 0){
-      this.recoilTimer -= dt;
-      if(this.recoilTimer <= 0) this.animFrame = 0;
-    }
-    // #20: Bonificación de alcance por terreno elevado (arena/roca)
-    if(this.type === 'archer' && this.game && this.game.map){
-      const tile = this.game.map.tiles[this.game.map.idx(this.tileX, this.tileY)];
-      const baseR = UNIT_INFO[U_ARCHER].range + ((this.owner==='player' && this.game.player.techs.rangedRange) ? 30 : 0);
-      this.range = (tile === 2 || tile === 3) ? Math.round(baseR * 1.15) : baseR;
-    }
-    if(this.order === 'repair' && this.repairTarget){
-      const b = this.repairTarget;
-      if(b.dead || b.hp >= b.maxHp){ this.order = 'idle'; return; }
-      if(Utils.dist(this.x, this.y, b.cx, b.cy) > 36){
-        this.target = b; this.doMove(dt);
-      } else {
-        const resPool = this.owner === 'player' ? this.game.player.resources : this.game.ai.resources;
-        const woodCost = 3 * dt;
-        if(resPool[RES.WOOD] >= woodCost){
-          resPool[RES.WOOD] -= woodCost;
-          b.hp = Math.min(b.maxHp, b.hp + 15 * dt);
-          this.animSpeed = 6;
-        } else {
-          this.order = 'idle';
-          if(this.owner === 'player') this.game.notify('Madera insuficiente para reparar', 'warn');
-        }
-      }
-      return;
-    }
-    if(this.order === 'farm' && this.farmTarget){
-      const f = this.farmTarget;
-      if(f.dead){ this.order = 'idle'; return; }
-      if(Utils.dist(this.x, this.y, f.cx, f.cy) > 28){
-        this.target = f; this.doMove(dt);
-      } else {
-        this.farmTimer = (this.farmTimer || 0) + dt;
-        if(this.farmTimer >= 1.2){
-          this.farmTimer = 0;
-          const mult = (this.owner==='player' && this.game.player.techs.foodGathering) ? 1.15 : 1;
-          const gain = Math.round(8 * mult);
-          if(this.owner === 'player'){
-            this.game.player.resources[RES.FOOD] += gain;
-            this.game.spawnGatherFeedback(f.cx, f.cy, RES.FOOD, gain);
-          } else {
-            this.game.ai.resources[RES.FOOD] += gain;
-          }
-        }
-      }
-      return;
-    }
-    // #3: Posturas de combate al estar inactivo
-    if(this.order === 'idle' && this.dmg > 0 && !(this instanceof Villager)){
-      const stance = this.stance || 'aggressive';
-      if(stance === 'hold'){
-        const enemy = this.findEnemyInRange(this.range || 32);
-        if(enemy && this.atkCooldown <= 0) this.attackTarget(enemy);
-      } else if(stance === 'defensive'){
-        const enemy = this.findEnemyInRange(Math.max(this.range || 40, 64));
-        if(enemy && this.atkCooldown <= 0) this.attackTarget(enemy);
-      }
-    }
-    origUnitUpdate.call(this, dt);
-  };
-
-  // #9: Reembolso del 100% en cola de producción
-  Building.prototype.cancelQueue = function(idx){
-    if(idx < 0 || idx >= this.queue.length) return;
-    const item = this.queue[idx];
-    const info = UNIT_INFO[item.type];
-    const pool = this.owner === 'player' ? this.game.player.resources : this.game.ai.resources;
-    if(info && pool){
-      for(let i = 0; i < 4; i++) pool[i] += info.cost[i];
-    }
-    this.queue.splice(idx, 1);
-    if(idx === 0) this.queueTime = 0;
-  };
-
-  // #11 y #17: Torres con flechas dobles / +25% alcance y destello ámbar en edificios ociosos
-  const origBldUpdate = Building.prototype.update;
-  Building.prototype.update = function(dt){
-    if(this.type === 'tower' && this.buildProgress >= 1){
-      const hasTech = this.owner === 'player' ? this.game.player.techs.rangedAttack : this.game.ai.techs.rangedAttack;
-      this.range = hasTech ? 225 : 180;
-    }
-    origBldUpdate.call(this, dt);
-  };
-
-  const origBldRender = Building.prototype.render;
-  Building.prototype.render = function(ctx, cam){
-    origBldRender.call(this, ctx, cam);
-    if(this.owner === 'player' && !this.dead && this.buildProgress >= 1 && this.queue.length === 0){
-      if(['town','barracks','range','stable'].includes(this.type) && this.game.player.resources[RES.FOOD] >= 50){
-        const s = cam.worldToScreen(this.x, this.y);
-        const sz = this.size * 32 * cam.zoom;
-        const pulse = 0.25 + 0.2 * Math.sin(this.game.elapsed * 5);
-        ctx.strokeStyle = `rgba(255, 190, 40, ${pulse})`;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(s.x + 1, s.y + 1, sz - 2, sz - 2);
-      }
-    }
-  };
-
-  // #12: Alerta visual en recursos agotándose (< 20%)
-  const origResRender = ResourceEntity.prototype.render;
-  ResourceEntity.prototype.render = function(ctx, cam, elapsed){
-    origResRender.call(this, ctx, cam, elapsed);
-    if(!this.dead && this.amount > 0 && this.amount / this.maxAmount < 0.2){
-      const s = cam.worldToScreen(this.x, this.y);
-      const ts = 32 * cam.zoom;
-      const alpha = 0.4 + 0.4 * Math.sin((elapsed || 0) * 8);
-      ctx.strokeStyle = `rgba(255, 80, 40, ${alpha})`;
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(s.x + 2, s.y + 2, ts - 4, ts - 4);
-    }
-  };
-
-  // #13, #14 y #18: Atajos globales (Ctrl+A ejército, Shift+, aldeanos, F cuadro, G línea, V cuña, Z/X/C posturas)
-  const origKeyDown = Game.prototype.onKeyDown;
-  Game.prototype.onKeyDown = function(e){
-    const k = e.key.toLowerCase();
-    if((e.ctrlKey || e.metaKey) && k === 'a'){
-      e.preventDefault();
-      this.selection = this.units.filter(u => !u.dead && u.owner === 'player' && u.type !== U_VILLAGER);
-      if(this.selection.length > 0){
-        AudioManager.SFX.select();
-        this.notify('Ejército seleccionado (' + this.selection.length + ')', 'info');
-      }
-      return;
-    }
-    if(e.shiftKey && (k === ',' || k === '<')){
-      e.preventDefault();
-      this.selection = this.units.filter(u => !u.dead && u.owner === 'player' && u.type === U_VILLAGER && u.order === 'idle');
-      if(this.selection.length > 0) this.notify('Todos los aldeanos inactivos (' + this.selection.length + ')', 'info');
-      return;
-    }
-    if((k === 'f' || k === 'g' || k === 'v') && this.selection.length > 1){
-      const cx = this.selection.reduce((s,u)=>s+u.x,0)/this.selection.length;
-      const cy = this.selection.reduce((s,u)=>s+u.y,0)/this.selection.length;
-      if(k === 'f'){
-        const cols = Math.ceil(Math.sqrt(this.selection.length));
-        this.selection.forEach((u,i)=>{
-          u.setOrder('move', {x: cx + ((i % cols) - cols/2) * 24, y: cy + (Math.floor(i / cols) - cols/2) * 24});
-        });
-        this.notify('Formación en cuadro', 'info');
-      } else if(k === 'g'){
-        this.selection.forEach((u,i)=>{
-          u.setOrder('move', {x: cx + (i - this.selection.length/2) * 22, y: cy});
-        });
-        this.notify('Formación en línea', 'info');
-      } else if(k === 'v'){
-        this.selection.forEach((u,i)=>{
-          const side = (i % 2 === 0 ? 1 : -1) * Math.ceil(i / 2);
-          u.setOrder('move', {x: cx + side * 20, y: cy + Math.abs(side) * 18});
-        });
-        this.notify('Formación en cuña', 'info');
-      }
-      return;
-    }
-    if((k === 'z' || k === 'x' || k === 'c') && this.selection.some(u => u instanceof Unit)){
-      const st = k === 'z' ? 'aggressive' : k === 'x' ? 'defensive' : 'hold';
-      const lbl = k === 'z' ? 'Agresiva' : k === 'x' ? 'Defensiva' : 'Mantener terreno';
-      for(const u of this.selection) if(u instanceof Unit) u.setStance(st);
-      this.notify('Postura: ' + lbl, 'info');
-      return;
-    }
-    origKeyDown.call(this, e);
-  };
-
-  // #15 & #16: Minimapa con Viewport de cámara y Alertas de combate
-  const origMinimapRender = Minimap.prototype.render;
-  Minimap.prototype.render = function(){
-    origMinimapRender.call(this);
-    const ctx = this.ctx, w = this.canvas.width, h = this.canvas.height;
-    const map = this.game.map, sc = this.scale, cam = this.game.camera;
-    const ox = (w - map.w * sc) / 2, oy = (h - map.h * sc) / 2;
-    const vx = ox + (cam.x / 32) * sc;
-    const vy = oy + (cam.y / 32) * sc;
-    const vw = (cam.viewportW / (32 * cam.zoom)) * sc;
-    const vh = (cam.viewportH / (32 * cam.zoom)) * sc;
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(vx, vy, vw, vh);
-    for(const ent of [...this.game.units, ...this.game.buildings]){
-      if(!ent.dead && ent.owner === 'player' && ent.damageFlash > 0){
-        const px = ox + ent.tileX * sc, py = oy + ent.tileY * sc;
-        ctx.strokeStyle = '#ff3030';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(px, py, 6 + Math.sin(this.game.elapsed * 12) * 2, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
-  };
-
-  // #19: IA Adaptativa según composición del jugador
-  const origAIUpdate = EnemyAI.prototype.update;
-  EnemyAI.prototype.update = function(dt){
-    this._adaptTimer = (this._adaptTimer || 0) + dt;
-    if(this._adaptTimer >= 15){
-      this._adaptTimer = 0;
-      const pUnits = this.game.units.filter(u => !u.dead && u.owner === 'player');
-      const archers = pUnits.filter(u => u.type === U_ARCHER).length;
-      const cav = pUnits.filter(u => u.type === U_CAVALRY).length;
-      const walls = this.game.buildings.filter(b => !b.dead && b.owner === 'player' && b.type === 'wall').length;
-      if(archers > cav + 2) this.preferredUnit = U_CAVALRY;
-      else if(cav > archers + 2) this.preferredUnit = U_SWORDSMAN;
-      else if(walls >= 3) this.preferredUnit = U_CATAPULT;
-      else this.preferredUnit = null;
-    }
-    origAIUpdate.call(this, dt);
-  };
-})();
 </script>
 <script>
 // =====================================================================
@@ -2068,7 +1713,7 @@ class ResourceEntity extends Entity{
     this.capacity=10; // per trip
   }
   get spriteKey(){
-    if(this.type==='tree')return Sprites.get('unit:tree,'+this.variant)||Sprites.get('tree:'+this.variant);
+    if(this.type==='tree')return Sprites.get('tree:'+this.variant);
     if(this.type==='stone')return Sprites.get('rock:'+this.variant);
     if(this.type==='gold')return Sprites.get('ore:'+this.variant);
     if(this.type==='bush')return Sprites.get('bush:0');
@@ -3593,8 +3238,12 @@ class EnemyAI{
     // Train military
     const barracks=this.game.buildings.find(b=>!b.dead&&b.owner===this.owner&&b.type===BLD.BARRACKS&&b.buildProgress>=1);
     if(barracks&&barracks.queue.length<2){
-      // En edad 2, priorizar catapultas para asedio
-      if(this.age>=2&&this.canAfford(UNIT_INFO[U_CATAPULT].cost)){
+      // Priorizar unidad según contramedida táctica de IA adaptativa o asedio
+      if(this.preferredUnit===U_CATAPULT&&this.age>=2&&this.canAfford(UNIT_INFO[U_CATAPULT].cost)){
+        barracks.enqueueUnit(U_CATAPULT);
+      } else if(this.preferredUnit===U_SWORDSMAN&&this.age>=1&&this.canAfford(UNIT_INFO[U_SWORDSMAN].cost)){
+        barracks.enqueueUnit(U_SWORDSMAN);
+      } else if(this.age>=2&&this.canAfford(UNIT_INFO[U_CATAPULT].cost)){
         barracks.enqueueUnit(U_CATAPULT);
       } else {
         const r=Utils.randInt(0,2);
@@ -3603,10 +3252,11 @@ class EnemyAI{
       }
     }
     if(this.age>=1){
+      const stable=this.game.buildings.find(b=>!b.dead&&b.owner===this.owner&&b.type===BLD.STABLE&&b.buildProgress>=1&&b.queue.length<2);
+      if(this.preferredUnit===U_CAVALRY&&stable&&this.canAfford(UNIT_INFO[U_CAVALRY].cost))stable.enqueueUnit(U_CAVALRY);
       const range=this.game.buildings.find(b=>!b.dead&&b.owner===this.owner&&b.type===BLD.RANGE&&b.buildProgress>=1&&b.queue.length<2);
       if(range&&this.canAfford(UNIT_INFO[U_ARCHER].cost))range.enqueueUnit(U_ARCHER);
-      const stable=this.game.buildings.find(b=>!b.dead&&b.owner===this.owner&&b.type===BLD.STABLE&&b.buildProgress>=1&&b.queue.length<2);
-      if(stable&&this.canAfford(UNIT_INFO[U_CAVALRY].cost))stable.enqueueUnit(U_CAVALRY);
+      if(stable&&stable.queue.length<2&&this.canAfford(UNIT_INFO[U_CAVALRY].cost))stable.enqueueUnit(U_CAVALRY);
       // NUEVO: entrenar médicos si hay hospital y unidades heridas
       const hospital=this.game.buildings.find(b=>!b.dead&&b.owner===this.owner&&b.type===BLD.HOSPITAL&&b.buildProgress>=1&&b.queue.length<1);
       const hasWounded=this.game.units.some(u=>!u.dead&&u.owner===this.owner&&u.hp<u.maxHp*0.7);
@@ -7102,6 +6752,1183 @@ class DustEffect{
     ctx.globalAlpha=1;
   }
 }
+
+// =====================================================================
+// 2. PARCHE DE LAS 20 MEJORAS DE JUGABILIDAD (Inyectar antes del Bootstrap)
+// =====================================================================
+(function applyGameplayImprovements(){
+  // #1: Sistema de Veteranos y Rangos (3, 7, 12 bajas)
+  Unit.prototype.addKill = function(){
+    this.kills = (this.kills||0) + 1;
+    const prevRank = this.rank || 0;
+    const newRank = this.kills >= 12 ? 3 : this.kills >= 7 ? 2 : this.kills >= 3 ? 1 : 0;
+    if(newRank > prevRank){
+      this.rank = newRank;
+      const bonusHp = Math.round(UNIT_INFO[this.type].hp * 0.15);
+      this.maxHp += bonusHp;
+      this.hp = Math.min(this.maxHp, this.hp + bonusHp);
+      this.dmg += 1;
+      if(this.game && this.owner === 'player'){
+        const names = ['','Veterano','Élite','Campeón'];
+        this.game.effects.push(new FloatingText(this.cx, this.cy - 14, '★ ' + names[newRank], '#ffd700'));
+      }
+    }
+  };
+
+  const origUnitDie = Unit.prototype.die;
+  Unit.prototype.die = function(from){
+    if(!this.dead && from && from instanceof Unit && !from.dead){
+      from.addKill();
+    }
+    origUnitDie.call(this, from);
+  };
+
+  // Insignia dorada de veterano sobre unidad
+  const origUnitRender = Unit.prototype.render;
+  Unit.prototype.render = function(ctx, cam){
+    origUnitRender.call(this, ctx, cam);
+    if(this.rank > 0 && !this.dead){
+      const s = cam.worldToScreen(this.x, this.y);
+      const ts = 32 * cam.zoom;
+      ctx.fillStyle = '#ffd700';
+      ctx.font = 'bold ' + Math.max(8, Math.round(9 * cam.zoom)) + 'px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('★'.repeat(this.rank), s.x + ts / 2, s.y - 6);
+    }
+  };
+
+  // #2 y #5 y #20: Triángulo táctico, números flotantes críticos y bonificaciones de terreno
+  const origAttackTarget = Unit.prototype.attackTarget;
+  Unit.prototype.attackTarget = function(t){
+    this.atkCooldown = 1 / this.atkSpd;
+    let dmg = Math.max(1, this.dmg - (t.armor || 0));
+    let isCrit = false;
+
+    if(this.owner === 'player'){
+      const techs = this.game.player.techs;
+      if(this.type === 'archer' && techs.rangedAttack) dmg += 2;
+      if((this.type === 'militia' || this.type === 'swordsman') && techs.infantryAttack) dmg += 2;
+    } else if(this.game.ai){
+      if(this.game.ai.difficulty === 'hard') dmg += 2;
+      else if(this.game.ai.difficulty === 'normal') dmg += 1;
+    }
+
+    // Triángulo táctico
+    if(this.type === 'cavalry' && t.type === 'archer'){ dmg *= 1.35; isCrit = true; }
+    else if(this.type === 'archer' && (t.type === 'militia' || t.type === 'swordsman')){ dmg *= 1.25; isCrit = true; }
+    else if((this.type === 'militia' || this.type === 'swordsman') && (t.type === 'cavalry' || t instanceof Building)){ dmg *= 1.25; isCrit = true; }
+
+    // #20: Cobertura en bosque (-15% daño a distancia)
+    if((this.type === 'archer' || this.type === 'tower') && t instanceof Unit){
+      const nearTree = this.game.resources.some(r => !r.dead && r.type === 'tree' && Utils.dist2(t.x, t.y, r.x, r.y) < 48*48);
+      if(nearTree) dmg *= 0.85;
+    }
+
+    dmg = Math.max(1, Math.round(dmg));
+    if(this.type === 'archer'){
+      this.game.spawnProjectile(this, t, dmg);
+      AudioManager.SFX.arrow();
+    } else {
+      const ang = Utils.angle(this.x, this.y, t.cx, t.cy);
+      this.game.spawnSlash(t.cx, t.cy, ang);
+      t.takeDamage(dmg, this);
+      this.game.spawnHitEffect(t.cx, t.cy);
+      if(isCrit){
+        this.game.spawnFloatingText(t.cx, t.cy - 12, '-' + dmg + '!', '#ffaa00');
+      } else {
+        this.game.spawnDamageNumber(t.cx, t.cy, dmg);
+      }
+      AudioManager.SFX.hit();
+    }
+    this.animFrame = 0;
+  };
+
+  // #3: Posturas de Combate ('aggressive' | 'defensive' | 'hold')
+  Unit.prototype.setStance = function(stance){
+    this.stance = stance;
+    if(stance === 'hold') this.order = 'hold';
+  };
+
+  // #4: Recoil visual en Catapulta
+  const origCatAttack = CatapultUnit.prototype.attackTarget;
+  CatapultUnit.prototype.attackTarget = function(t){
+    origCatAttack.call(this, t);
+    this.animFrame = 1;
+    this.recoilTimer = 0.6;
+  };
+
+  // #6: Prioridad de curación inteligente para Médicos (menor % HP)
+  MedicUnit.prototype.findWoundedAlly = function(range){
+    let best = null, lowestPct = 1.0;
+    const r2 = range * range;
+    for(const u of this.game.units){
+      if(u.dead || u.owner !== this.owner || u === this || u.hp >= u.maxHp) continue;
+      if(Utils.dist2(this.x, this.y, u.x, u.y) <= r2){
+        const pct = u.hp / u.maxHp;
+        if(pct < lowestPct){ lowestPct = pct; best = u; }
+      }
+    }
+    return best;
+  };
+
+  // #7 & #8: Granjas continuas + Reparación de edificios por aldeanos (consumiendo madera)
+  const origVillagerOrder = Unit.prototype.setOrder;
+  Unit.prototype.setOrder = function(order, targetOrPos){
+    if(this instanceof Villager && targetOrPos instanceof Building && targetOrPos.owner === this.owner){
+      if(targetOrPos.buildProgress < 1){
+        return origVillagerOrder.call(this, 'build', targetOrPos);
+      }
+      if(targetOrPos.hp < targetOrPos.maxHp){
+        this.repairTarget = targetOrPos;
+        this.target = targetOrPos;
+        this.order = 'repair';
+        return;
+      }
+      if(targetOrPos.type === 'farm'){
+        this.farmTarget = targetOrPos;
+        this.target = targetOrPos;
+        this.order = 'farm';
+        return;
+      }
+    }
+    return origVillagerOrder.call(this, order, targetOrPos);
+  };
+
+  const origUnitUpdate = Unit.prototype.update;
+  Unit.prototype.update = function(dt){
+    if(this.recoilTimer > 0){
+      this.recoilTimer -= dt;
+      if(this.recoilTimer <= 0) this.animFrame = 0;
+    }
+    // #20: Bonificación de alcance por terreno elevado (arena/roca)
+    if(this.type === 'archer' && this.game && this.game.map){
+      const tile = this.game.map.tiles[this.game.map.idx(this.tileX, this.tileY)];
+      const baseR = UNIT_INFO[U_ARCHER].range + ((this.owner==='player' && this.game.player.techs.rangedRange) ? 30 : 0);
+      this.range = (tile === 2 || tile === 3) ? Math.round(baseR * 1.15) : baseR;
+    }
+    if(this.order === 'repair' && this.repairTarget){
+      const b = this.repairTarget;
+      if(b.dead || b.hp >= b.maxHp){ this.order = 'idle'; return; }
+      if(Utils.dist(this.x, this.y, b.cx, b.cy) > 36){
+        this.target = b; this.doMove(dt);
+      } else {
+        const resPool = this.owner === 'player' ? this.game.player.resources : this.game.ai.resources;
+        const woodCost = 3 * dt;
+        if(resPool[RES.WOOD] >= woodCost){
+          resPool[RES.WOOD] -= woodCost;
+          b.hp = Math.min(b.maxHp, b.hp + 15 * dt);
+          this.animSpeed = 6;
+        } else {
+          this.order = 'idle';
+          if(this.owner === 'player') this.game.notify('Madera insuficiente para reparar', 'warn');
+        }
+      }
+      return;
+    }
+    if(this.order === 'farm' && this.farmTarget){
+      const f = this.farmTarget;
+      if(f.dead){ this.order = 'idle'; return; }
+      if(Utils.dist(this.x, this.y, f.cx, f.cy) > 28){
+        this.target = f; this.doMove(dt);
+      } else {
+        this.farmTimer = (this.farmTimer || 0) + dt;
+        if(this.farmTimer >= 1.2){
+          this.farmTimer = 0;
+          const mult = (this.owner==='player' && this.game.player.techs.foodGathering) ? 1.15 : 1;
+          const gain = Math.round(8 * mult);
+          if(this.owner === 'player'){
+            this.game.player.resources[RES.FOOD] += gain;
+            this.game.spawnGatherFeedback(f.cx, f.cy, RES.FOOD, gain);
+          } else {
+            this.game.ai.resources[RES.FOOD] += gain;
+          }
+        }
+      }
+      return;
+    }
+    // #3: Posturas de combate al estar inactivo
+    if(this.order === 'idle' && this.dmg > 0 && !(this instanceof Villager)){
+      const stance = this.stance || 'aggressive';
+      if(stance === 'hold'){
+        const enemy = this.findEnemyInRange(this.range || 32);
+        if(enemy && this.atkCooldown <= 0) this.attackTarget(enemy);
+      } else if(stance === 'defensive'){
+        const enemy = this.findEnemyInRange(Math.max(this.range || 40, 64));
+        if(enemy && this.atkCooldown <= 0) this.attackTarget(enemy);
+      }
+    }
+    origUnitUpdate.call(this, dt);
+  };
+
+  // #9: Reembolso del 100% en cola de producción
+  Building.prototype.cancelQueue = function(idx){
+    if(idx < 0 || idx >= this.queue.length) return;
+    const item = this.queue[idx];
+    const info = UNIT_INFO[item.type];
+    const pool = this.owner === 'player' ? this.game.player.resources : this.game.ai.resources;
+    if(info && pool){
+      for(let i = 0; i < 4; i++) pool[i] += info.cost[i];
+    }
+    this.queue.splice(idx, 1);
+    if(idx === 0) this.queueTime = 0;
+  };
+
+  // #11 y #17: Torres con flechas dobles / +25% alcance y destello ámbar en edificios ociosos
+  const origBldUpdate = Building.prototype.update;
+  Building.prototype.update = function(dt){
+    if(this.type === 'tower' && this.buildProgress >= 1){
+      const hasTech = this.owner === 'player' ? this.game.player.techs.rangedAttack : this.game.ai.techs.rangedAttack;
+      this.range = hasTech ? 225 : 180;
+    }
+    origBldUpdate.call(this, dt);
+  };
+
+  const origBldRender = Building.prototype.render;
+  Building.prototype.render = function(ctx, cam){
+    origBldRender.call(this, ctx, cam);
+    if(this.owner === 'player' && !this.dead && this.buildProgress >= 1 && this.queue.length === 0){
+      if(['town','barracks','range','stable'].includes(this.type) && this.game.player.resources[RES.FOOD] >= 50){
+        const s = cam.worldToScreen(this.x, this.y);
+        const sz = this.size * 32 * cam.zoom;
+        const pulse = 0.25 + 0.2 * Math.sin(this.game.elapsed * 5);
+        ctx.strokeStyle = `rgba(255, 190, 40, ${pulse})`;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(s.x + 1, s.y + 1, sz - 2, sz - 2);
+      }
+    }
+  };
+
+  // #12: Alerta visual en recursos agotándose (< 20%)
+  const origResRender = ResourceEntity.prototype.render;
+  ResourceEntity.prototype.render = function(ctx, cam, elapsed){
+    origResRender.call(this, ctx, cam, elapsed);
+    if(!this.dead && this.amount > 0 && this.amount / this.maxAmount < 0.2){
+      const s = cam.worldToScreen(this.x, this.y);
+      const ts = 32 * cam.zoom;
+      const alpha = 0.4 + 0.4 * Math.sin((elapsed || 0) * 8);
+      ctx.strokeStyle = `rgba(255, 80, 40, ${alpha})`;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(s.x + 2, s.y + 2, ts - 4, ts - 4);
+    }
+  };
+
+  // #13, #14 y #18: Atajos globales (Ctrl+A ejército, Shift+, aldeanos, F cuadro, G línea, V cuña, Z/X/C posturas)
+  const origKeyDown = Game.prototype.onKeyDown;
+  Game.prototype.onKeyDown = function(e){
+    const k = e.key.toLowerCase();
+    if((e.ctrlKey || e.metaKey) && k === 'a'){
+      e.preventDefault();
+      this.selection = this.units.filter(u => !u.dead && u.owner === 'player' && u.type !== U_VILLAGER);
+      if(this.selection.length > 0){
+        AudioManager.SFX.select();
+        this.notify('Ejército seleccionado (' + this.selection.length + ')', 'info');
+      }
+      return;
+    }
+    if(e.shiftKey && (k === ',' || k === '<')){
+      e.preventDefault();
+      this.selection = this.units.filter(u => !u.dead && u.owner === 'player' && u.type === U_VILLAGER && u.order === 'idle');
+      if(this.selection.length > 0) this.notify('Todos los aldeanos inactivos (' + this.selection.length + ')', 'info');
+      return;
+    }
+    if((k === 'f' || k === 'g' || k === 'v') && this.selection.length > 1){
+      const cx = this.selection.reduce((s,u)=>s+u.x,0)/this.selection.length;
+      const cy = this.selection.reduce((s,u)=>s+u.y,0)/this.selection.length;
+      if(k === 'f'){
+        const cols = Math.ceil(Math.sqrt(this.selection.length));
+        this.selection.forEach((u,i)=>{
+          u.setOrder('move', {x: cx + ((i % cols) - cols/2) * 24, y: cy + (Math.floor(i / cols) - cols/2) * 24});
+        });
+        this.notify('Formación en cuadro', 'info');
+      } else if(k === 'g'){
+        this.selection.forEach((u,i)=>{
+          u.setOrder('move', {x: cx + (i - this.selection.length/2) * 22, y: cy});
+        });
+        this.notify('Formación en línea', 'info');
+      } else if(k === 'v'){
+        this.selection.forEach((u,i)=>{
+          const side = (i % 2 === 0 ? 1 : -1) * Math.ceil(i / 2);
+          u.setOrder('move', {x: cx + side * 20, y: cy + Math.abs(side) * 18});
+        });
+        this.notify('Formación en cuña', 'info');
+      }
+      return;
+    }
+    if((k === 'z' || k === 'x' || k === 'c') && this.selection.some(u => u instanceof Unit)){
+      const st = k === 'z' ? 'aggressive' : k === 'x' ? 'defensive' : 'hold';
+      const lbl = k === 'z' ? 'Agresiva' : k === 'x' ? 'Defensiva' : 'Mantener terreno';
+      for(const u of this.selection) if(u instanceof Unit) u.setStance(st);
+      this.notify('Postura: ' + lbl, 'info');
+      return;
+    }
+    origKeyDown.call(this, e);
+  };
+
+  // #15 & #16: Minimapa con Viewport de cámara y Alertas de combate
+  const origMinimapRender = Minimap.prototype.render;
+  Minimap.prototype.render = function(){
+    origMinimapRender.call(this);
+    const ctx = this.ctx, w = this.canvas.width, h = this.canvas.height;
+    const map = this.game.map, sc = this.scale, cam = this.game.camera;
+    const ox = (w - map.w * sc) / 2, oy = (h - map.h * sc) / 2;
+    const vx = ox + (cam.x / 32) * sc;
+    const vy = oy + (cam.y / 32) * sc;
+    const vw = (cam.viewportW / (32 * cam.zoom)) * sc;
+    const vh = (cam.viewportH / (32 * cam.zoom)) * sc;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(vx, vy, vw, vh);
+    for(const ent of [...this.game.units, ...this.game.buildings]){
+      if(!ent.dead && ent.owner === 'player' && ent.damageFlash > 0){
+        const px = ox + ent.tileX * sc, py = oy + ent.tileY * sc;
+        ctx.strokeStyle = '#ff3030';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(px, py, 6 + Math.sin(this.game.elapsed * 12) * 2, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+  };
+
+  // #19: IA Adaptativa según composición del jugador
+  const origAIUpdate = EnemyAI.prototype.update;
+  EnemyAI.prototype.update = function(dt){
+    this._adaptTimer = (this._adaptTimer || 0) + dt;
+    if(this._adaptTimer >= 15){
+      this._adaptTimer = 0;
+      const pUnits = this.game.units.filter(u => !u.dead && u.owner === 'player');
+      const archers = pUnits.filter(u => u.type === U_ARCHER).length;
+      const cav = pUnits.filter(u => u.type === U_CAVALRY).length;
+      const walls = this.game.buildings.filter(b => !b.dead && b.owner === 'player' && b.type === 'wall').length;
+      if(archers > cav + 2) this.preferredUnit = U_CAVALRY;
+      else if(cav > archers + 2) this.preferredUnit = U_SWORDSMAN;
+      else if(walls >= 3) this.preferredUnit = U_CATAPULT;
+      else this.preferredUnit = null;
+    }
+    origAIUpdate.call(this, dt);
+  };
+})();
+
+
+// =====================================================================
+// 3. PARCHE DE LAS 10 MEJORAS GRÁFICAS Y DE RENDERIZADO
+// =====================================================================
+(function applyGraphicsImprovements(){
+  // -------------------------------------------------------------------
+  // #1 & #2: Pre-renderizado de terreno estático en chunks (16x16) + Autotiling de bordes entre biomas
+  // -------------------------------------------------------------------
+  const CHUNK_SIZE = 16;
+  const CHUNK_PX = CHUNK_SIZE * 32; // 512x512 px base
+
+  Game.prototype.buildTerrainChunk = function(cx, cy){
+    const c = document.createElement('canvas');
+    c.width = CHUNK_PX;
+    c.height = CHUNK_PX;
+    const ctx = c.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    const map = this.map;
+    const x0 = cx * CHUNK_SIZE;
+    const y0 = cy * CHUNK_SIZE;
+
+    for(let ly = 0; ly < CHUNK_SIZE; ly++){
+      const y = y0 + ly;
+      if(y >= map.h) break;
+      for(let lx = 0; lx < CHUNK_SIZE; lx++){
+        const x = x0 + lx;
+        if(x >= map.w) break;
+        const t = map.tiles[map.idx(x, y)];
+        const px = lx * 32, py = ly * 32;
+        const hash = (x * 73856093 ^ y * 19349663) >>> 0;
+
+        // Fondo base del tile (para agua se dibuja base profunda; olas van encima)
+        ctx.fillStyle = t === TILE.WATER ? '#326ea8' : (TILE_COLORS[t] || '#80a030');
+        ctx.fillRect(px, py, 32, 32);
+
+        if(t === TILE.GRASS){
+          const variant = hash % 4;
+          if(variant === 0){
+            ctx.fillStyle = 'rgba(74,106,48,0.38)';
+            ctx.fillRect(px + (hash % 8) * 4, py + ((hash >> 4) % 8) * 4, 10, 10);
+          } else if(variant === 2){
+            ctx.fillStyle = 'rgba(150,196,80,0.35)';
+            ctx.fillRect(px + ((hash >> 2) % 6) * 4, py + ((hash >> 6) % 6) * 4, 8, 6);
+          }
+          // Pequeñas briznas estáticas base
+          ctx.fillStyle = 'rgba(98,138,44,0.65)';
+          for(let i = 0; i < 3; i++){
+            const gx = px + ((hash >> (i * 3)) % 14) * 2 + 2;
+            const gy = py + ((hash >> (i * 3 + 7)) % 14) * 2 + 2;
+            ctx.fillRect(gx, gy, 2, 2);
+          }
+        } else if(t === TILE.DIRT){
+          ctx.fillStyle = 'rgba(165,116,58,0.5)';
+          for(let i = 0; i < 3; i++){
+            ctx.fillRect(px + ((hash >> (i * 4)) % 13) * 2 + 2, py + ((hash >> (i * 4 + 8)) % 13) * 2 + 2, 3, 2);
+          }
+          ctx.fillStyle = 'rgba(90,56,24,0.35)';
+          ctx.fillRect(px + 12, py + 10, 2, 6);
+        } else if(t === TILE.SAND){
+          ctx.fillStyle = 'rgba(238,210,150,0.65)';
+          for(let i = 0; i < 5; i++){
+            ctx.fillRect(px + ((hash >> (i * 2)) % 14) * 2 + 1, py + ((hash >> (i * 2 + 4)) % 14) * 2 + 1, 2, 2);
+          }
+        } else if(t === TILE.FOREST){
+          ctx.fillStyle = '#3a5a20';
+          ctx.fillRect(px, py, 32, 32);
+          ctx.fillStyle = 'rgba(74,106,48,0.75)';
+          ctx.fillRect(px + (hash % 7) * 4 + 2, py + ((hash >> 4) % 7) * 4 + 2, 6, 6);
+          ctx.fillStyle = 'rgba(28,54,16,0.55)';
+          ctx.fillRect(px + ((hash >> 8) % 7) * 4 + 2, py + ((hash >> 12) % 7) * 4 + 2, 4, 4);
+        } else if(t === TILE.MOUNTAIN){
+          ctx.fillStyle = '#7e7062';
+          ctx.fillRect(px, py + 16, 32, 16);
+          ctx.fillStyle = '#a89888';
+          ctx.fillRect(px, py, 32, 16);
+          ctx.fillStyle = 'rgba(65,52,48,0.55)';
+          ctx.fillRect(px + (hash % 4) * 7 + 2, py + 8, 5, 16);
+          if(hash % 4 === 0){
+            ctx.fillStyle = 'rgba(230,235,245,0.85)';
+            ctx.fillRect(px + 6, py, 20, 5);
+          }
+        } else if(t === TILE.ROCK){
+          ctx.fillStyle = '#9a8c7c';
+          ctx.fillRect(px + 5, py + 5, 22, 22);
+          ctx.fillStyle = '#bdb0a0';
+          ctx.fillRect(px + 6, py + 6, 20, 4);
+          ctx.fillStyle = 'rgba(65,52,48,0.5)';
+          ctx.fillRect(px + 9, py + 16, 12, 6);
+        } else if(t === TILE.ORE){
+          ctx.fillStyle = '#8c7e70';
+          ctx.fillRect(px, py, 32, 32);
+          ctx.fillStyle = '#d4af37';
+          for(let i = 0; i < 4; i++){
+            ctx.fillRect(px + ((hash >> (i * 3)) % 12) * 2 + 3, py + ((hash >> (i * 3 + 8)) % 12) * 2 + 3, 4, 3);
+          }
+        }
+
+        // #2: Autotiling y transiciones pixel-art de 2-3 px entre biomas
+        const nTop = map.get(x, y - 1);
+        const nBot = map.get(x, y + 1);
+        const nLeft = map.get(x - 1, y);
+        const nRight = map.get(x + 1, y);
+
+        // Orillas graduadas de arena/tierra alrededor del agua
+        if(t === TILE.WATER){
+          const shoreLight = 'rgba(224, 196, 136, 0.72)';
+          const foamEdge = 'rgba(160, 215, 250, 0.55)';
+          if(nTop !== TILE.WATER){
+            ctx.fillStyle = shoreLight; ctx.fillRect(px, py, 32, 3);
+            ctx.fillStyle = foamEdge;   ctx.fillRect(px, py + 3, 32, 2);
+          }
+          if(nBot !== TILE.WATER){
+            ctx.fillStyle = shoreLight; ctx.fillRect(px, py + 29, 32, 3);
+            ctx.fillStyle = foamEdge;   ctx.fillRect(px, py + 27, 32, 2);
+          }
+          if(nLeft !== TILE.WATER){
+            ctx.fillStyle = shoreLight; ctx.fillRect(px, py, 3, 32);
+            ctx.fillStyle = foamEdge;   ctx.fillRect(px + 3, py, 2, 32);
+          }
+          if(nRight !== TILE.WATER){
+            ctx.fillStyle = shoreLight; ctx.fillRect(px + 29, py, 3, 32);
+            ctx.fillStyle = foamEdge;   ctx.fillRect(px + 27, py, 2, 32);
+          }
+        }
+        // Bordes de césped invadiendo tierra o arena (dithering de 2-3 px)
+        if(t === TILE.DIRT || t === TILE.SAND){
+          const grassCol = '#72942a';
+          if(nTop === TILE.GRASS || nTop === TILE.FOREST){
+            ctx.fillStyle = grassCol;
+            for(let dx = 0; dx < 32; dx += 2) ctx.fillRect(px + dx, py, 2, (dx % 4 === 0) ? 3 : 2);
+          }
+          if(nBot === TILE.GRASS || nBot === TILE.FOREST){
+            ctx.fillStyle = grassCol;
+            for(let dx = 0; dx < 32; dx += 2) ctx.fillRect(px + dx, py + (dx % 4 === 0 ? 29 : 30), 2, (dx % 4 === 0) ? 3 : 2);
+          }
+          if(nLeft === TILE.GRASS || nLeft === TILE.FOREST){
+            ctx.fillStyle = grassCol;
+            for(let dy = 0; dy < 32; dy += 2) ctx.fillRect(px, py + dy, (dy % 4 === 0) ? 3 : 2, 2);
+          }
+          if(nRight === TILE.GRASS || nRight === TILE.FOREST){
+            ctx.fillStyle = grassCol;
+            for(let dy = 0; dy < 32; dy += 2) ctx.fillRect(px + (dy % 4 === 0 ? 29 : 30), py + dy, (dy % 4 === 0) ? 3 : 2, 2);
+          }
+        }
+        // Acantilados y sombras en montañas/rocas adyacentes a terreno llano
+        if(t === TILE.MOUNTAIN || t === TILE.ROCK){
+          if(nBot !== TILE.MOUNTAIN && nBot !== TILE.ROCK){
+            ctx.fillStyle = '#4a3c32';
+            ctx.fillRect(px, py + 29, 32, 3);
+          }
+          if(nTop !== TILE.MOUNTAIN && nTop !== TILE.ROCK){
+            ctx.fillStyle = '#cfc2b2';
+            ctx.fillRect(px, py, 32, 2);
+          }
+          if(nLeft !== TILE.MOUNTAIN && nLeft !== TILE.ROCK){
+            ctx.fillStyle = '#5e4e42';
+            ctx.fillRect(px, py, 2, 32);
+          }
+          if(nRight !== TILE.MOUNTAIN && nRight !== TILE.ROCK){
+            ctx.fillStyle = '#5e4e42';
+            ctx.fillRect(px + 30, py, 2, 32);
+          }
+        }
+      }
+    }
+    return c;
+  };
+
+  Game.prototype.renderTiles = function(ctx, cam){
+    if(!this.map) return;
+    if(!this._terrainChunks || this._terrainChunkSeed !== this.map.seed || this._terrainChunkW !== this.map.w){
+      this._terrainChunks = new Map();
+      this._terrainChunkSeed = this.map.seed;
+      this._terrainChunkW = this.map.w;
+    }
+    const vis = cam.visibleTiles;
+    const ts = 32 * cam.zoom;
+    const cx0 = Math.max(0, Math.floor(vis.x0 / CHUNK_SIZE));
+    const cy0 = Math.max(0, Math.floor(vis.y0 / CHUNK_SIZE));
+    const cx1 = Math.min(Math.ceil(this.map.w / CHUNK_SIZE) - 1, Math.floor(vis.x1 / CHUNK_SIZE));
+    const cy1 = Math.min(Math.ceil(this.map.h / CHUNK_SIZE) - 1, Math.floor(vis.y1 / CHUNK_SIZE));
+
+    // Dibujar chunks estáticos cacheados
+    for(let cy = cy0; cy <= cy1; cy++){
+      for(let cx = cx0; cx <= cx1; cx++){
+        const key = cx + ',' + cy;
+        let chunkCanvas = this._terrainChunks.get(key);
+        if(!chunkCanvas){
+          chunkCanvas = this.buildTerrainChunk(cx, cy);
+          this._terrainChunks.set(key, chunkCanvas);
+        }
+        const s = cam.worldToScreen(cx * CHUNK_PX, cy * CHUNK_PX);
+        const drawSize = CHUNK_PX * cam.zoom;
+        ctx.drawImage(chunkCanvas, Math.floor(s.x), Math.floor(s.y), Math.ceil(drawSize) + 1, Math.ceil(drawSize) + 1);
+      }
+    }
+
+    // Capa ligera animada encima: solo olas de agua y briznas de hierba meciendo con el viento
+    const yStart = Math.max(0, vis.y0), yEnd = Math.min(this.map.h - 1, vis.y1);
+    const xStart = Math.max(0, vis.x0), xEnd = Math.min(this.map.w - 1, vis.x1);
+    for(let y = yStart; y <= yEnd; y++){
+      for(let x = xStart; x <= xEnd; x++){
+        const t = this.map.tiles[this.map.idx(x, y)];
+        if(t === TILE.WATER){
+          const s = cam.worldToScreen(x * 32, y * 32);
+          const wave = Math.sin(this.waterFrame * 2 + x * 0.4 + y * 0.3) * 0.14;
+          const deep = Math.sin(this.waterFrame + x * 0.2 + y * 0.5) * 0.1;
+          ctx.fillStyle = 'rgba(120,185,255,' + (0.18 + wave) + ')';
+          ctx.fillRect(s.x, s.y + ts * (0.25 + deep), ts + 1, ts * 0.26);
+          if((x * 7 + y * 13 + Math.floor(this.waterFrame * 2)) % 17 === 0){
+            ctx.fillStyle = 'rgba(255,255,255,0.55)';
+            ctx.fillRect(s.x + ts * 0.35, s.y + ts * 0.42, 2, 2);
+          }
+        } else if(t === TILE.GRASS && ((x + y) & 1) === 0){
+          const s = cam.worldToScreen(x * 32, y * 32);
+          const hash = (x * 73856093 ^ y * 19349663) >>> 0;
+          const grassSway = Math.sin(this.elapsed * 2.2 + x * 0.35 + y * 0.25) * 1.2;
+          ctx.fillStyle = 'rgba(148,198,74,0.75)';
+          const gx = s.x + ((hash >> 3) % 12) * ts / 16 + 2;
+          const gy = s.y + ((hash >> 9) % 12) * ts / 16 + 2;
+          ctx.fillRect(gx + grassSway, gy, 1.5, 3);
+        }
+      }
+    }
+  };
+
+  // -------------------------------------------------------------------
+  // #3: Bordes suavizados con dithering en la Niebla de Guerra (Fog of War)
+  // -------------------------------------------------------------------
+  Game.prototype.renderFog = function(ctx, cam){
+    if(this.fog.revealAll) return;
+    const vis = cam.visibleTiles;
+    const ts = 32 * cam.zoom;
+    const playerTiles = new Set();
+    for(const u of this.units){
+      if(u.dead || u.owner !== 'player') continue;
+      for(let dy = -2; dy <= 2; dy++) for(let dx = -2; dx <= 2; dx++){
+        playerTiles.add((u.tileX + dx) + ',' + (u.tileY + dy));
+      }
+    }
+    for(const b of this.buildings){
+      if(b.dead || b.owner !== 'player') continue;
+      for(let dy = -2; dy <= b.size + 1; dy++) for(let dx = -2; dx <= b.size + 1; dx++){
+        playerTiles.add((Math.floor(b.x / 32) + dx) + ',' + (Math.floor(b.y / 32) + dy));
+      }
+    }
+
+    const isVis = (tx, ty) => playerTiles.has(tx + ',' + ty) || this.fog.isVisible(tx, ty);
+    const isExp = (tx, ty) => playerTiles.has(tx + ',' + ty) || this.fog.isExplored(tx, ty);
+    const edgePx = Math.max(2, Math.round(4 * cam.zoom));
+
+    for(let y = vis.y0; y <= vis.y1; y++){
+      if(y < 0 || y >= this.map.h) continue;
+      for(let x = vis.x0; x <= vis.x1; x++){
+        if(x < 0 || x >= this.map.w) continue;
+        if(playerTiles.has(x + ',' + y)) continue;
+        const s = cam.worldToScreen(x * 32, y * 32);
+
+        if(!isExp(x, y)){
+          // Celda desconocida
+          ctx.fillStyle = '#2d2118';
+          ctx.fillRect(s.x, s.y, ts + 1, ts + 1);
+          // Borde dithering si limita con celda explorada
+          ctx.fillStyle = 'rgba(72, 54, 40, 0.75)';
+          if(isExp(x, y - 1)) for(let i = 0; i < ts; i += 4) ctx.fillRect(s.x + i, s.y, 2, edgePx);
+          if(isExp(x, y + 1)) for(let i = 2; i < ts; i += 4) ctx.fillRect(s.x + i, s.y + ts - edgePx, 2, edgePx);
+          if(isExp(x - 1, y)) for(let i = 0; i < ts; i += 4) ctx.fillRect(s.x, s.y + i, edgePx, 2);
+          if(isExp(x + 1, y)) for(let i = 2; i < ts; i += 4) ctx.fillRect(s.x + ts - edgePx, s.y + i, edgePx, 2);
+        } else if(!isVis(x, y)){
+          // Celda explorada pero en penumbra
+          ctx.fillStyle = 'rgba(45, 33, 24, 0.46)';
+          ctx.fillRect(s.x, s.y, ts + 1, ts + 1);
+          // Transición dithering pixel-art hacia celdas visibles
+          ctx.fillStyle = 'rgba(45, 33, 24, 0.22)';
+          if(isVis(x, y - 1)) for(let i = 0; i < ts; i += 4) ctx.fillRect(s.x + i, s.y, 2, edgePx);
+          if(isVis(x, y + 1)) for(let i = 2; i < ts; i += 4) ctx.fillRect(s.x + i, s.y + ts - edgePx, 2, edgePx);
+          if(isVis(x - 1, y)) for(let i = 0; i < ts; i += 4) ctx.fillRect(s.x, s.y + i, edgePx, 2);
+          if(isVis(x + 1, y)) for(let i = 2; i < ts; i += 4) ctx.fillRect(s.x + ts - edgePx, s.y + i, edgePx, 2);
+        }
+      }
+    }
+  };
+
+  // -------------------------------------------------------------------
+  // #4: Orientación y animaciones de ataque/acción diferenciadas
+  // -------------------------------------------------------------------
+  const origUnitRender = Unit.prototype.render;
+  Unit.prototype.render = function(ctx, cam){
+    origUnitRender.call(this, ctx, cam);
+    if(this.dead) return;
+    const s = cam.worldToScreen(this.x, this.y);
+    const ts = 32 * cam.zoom;
+    const sc = cam.zoom;
+    const isAttacking = (this.order === 'attack' || this.order === 'defend' || this.order === 'attackmove') &&
+                        this.target && !this.target.dead && this.atkCooldown > (1 / this.atkSpd) * 0.45;
+    const isGathering = this.order === 'gather' && this.gatherTarget && !this.gatherTarget.dead &&
+                        Utils.dist(this.x, this.y, this.gatherTarget.cx, this.gatherTarget.cy) <= 28;
+
+    const dirSign = (this.facing === 'left') ? -1 : 1;
+    const cx = s.x + ts * 0.5;
+    const cy = s.y + ts * 0.52;
+
+    if(isAttacking){
+      const prog = Math.min(1, Math.max(0, (this.atkCooldown - (1 / this.atkSpd) * 0.45) / ((1 / this.atkSpd) * 0.55)));
+      if(this.type === 'archer'){
+        // Tensión del arco y flecha lista
+        ctx.save();
+        ctx.translate(cx + dirSign * 6 * sc, cy);
+        ctx.strokeStyle = '#6b3e18';
+        ctx.lineWidth = Math.max(1.5, 2 * sc);
+        ctx.beginPath();
+        ctx.arc(0, 0, 6 * sc, dirSign > 0 ? -1.1 : Math.PI - 1.1, dirSign > 0 ? 1.1 : Math.PI + 1.1);
+        ctx.stroke();
+        // Cuerda tensada hacia atrás
+        const pull = prog * 4 * sc;
+        ctx.strokeStyle = '#f4ebd0';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, -5 * sc);
+        ctx.lineTo(-dirSign * pull, 0);
+        ctx.lineTo(0, 5 * sc);
+        ctx.stroke();
+        // Flecha cargada
+        ctx.fillStyle = '#e8c070';
+        ctx.fillRect(-dirSign * pull, -1, dirSign * 8 * sc, 2);
+        ctx.restore();
+      } else if(this.type === 'militia' || this.type === 'swordsman' || this.type === 'cavalry'){
+        // Estocada / tajo de espada con destello metálico
+        ctx.save();
+        ctx.translate(cx + dirSign * 5 * sc, cy);
+        const swingAngle = (1 - prog) * 1.4 - 0.5;
+        ctx.rotate(dirSign > 0 ? swingAngle : Math.PI - swingAngle);
+        ctx.fillStyle = '#eef4fa';
+        ctx.fillRect(0, -1.5 * sc, 10 * sc, 2.5 * sc);
+        ctx.fillStyle = '#d4af37';
+        ctx.fillRect(0, -3 * sc, 2 * sc, 6 * sc);
+        ctx.restore();
+      }
+    } else if(isGathering && this instanceof Villager){
+      // Golpe rítmico de hacha o pico al recolectar
+      const swing = Math.sin(this.game.elapsed * 11);
+      ctx.save();
+      ctx.translate(cx + dirSign * 5 * sc, cy - 2 * sc);
+      ctx.rotate(dirSign * (swing * 0.7 - 0.3));
+      ctx.fillStyle = '#7a4a22';
+      ctx.fillRect(0, -1 * sc, 8 * sc, 2 * sc);
+      ctx.fillStyle = (this.gatherTarget.type === 'stone' || this.gatherTarget.type === 'gold') ? '#b0bac4' : '#d8e2ec';
+      ctx.fillRect(6 * sc, -3 * sc, 3 * sc, 6 * sc);
+      ctx.restore();
+    }
+  };
+
+  // -------------------------------------------------------------------
+  // #5: Proyectiles de flecha con rotación direccional y física de arco
+  // -------------------------------------------------------------------
+  const origProjInit = Projectile.prototype.update;
+  Projectile.prototype.update = function(dt){
+    if(this.startX === undefined){
+      this.startX = this.x;
+      this.startY = this.y;
+      this.initDist = (this.target && !this.target.dead) ? Math.max(1, Math.hypot(this.target.cx - this.x, this.target.cy - this.y)) : 1;
+      this.arcHeight = Math.min(34, this.initDist * 0.18);
+      this.vx = 0;
+      this.vy = 0;
+    }
+    const prevX = this.x, prevY = this.y;
+    origProjInit.call(this, dt);
+    if(!this.dead){
+      this.vx = (this.x - prevX) / Math.max(0.0001, dt);
+      this.vy = (this.y - prevY) / Math.max(0.0001, dt);
+      const traveled = Math.hypot(this.x - this.startX, this.y - this.startY);
+      const t = Math.min(1, traveled / this.initDist);
+      this.arcOffset = 4 * this.arcHeight * t * (1 - t);
+    }
+  };
+
+  Projectile.prototype.render = function(ctx, cam){
+    const arcY = this.arcOffset || 0;
+    const s = cam.worldToScreen(this.x, this.y - arcY);
+    const sc = Math.max(0.8, cam.zoom);
+
+    // Sombra proyectada en el suelo
+    const sh = cam.worldToScreen(this.x, this.y);
+    ctx.fillStyle = 'rgba(0,0,0,0.28)';
+    ctx.fillRect(sh.x - 2, sh.y, 4, 2);
+
+    // Estela suave
+    for(let i = 0; i < this.trail.length; i++){
+      const tr = this.trail[i];
+      if(tr.life <= 0) continue;
+      const ts = cam.worldToScreen(tr.x, tr.y - arcY * (i / Math.max(1, this.trail.length)));
+      ctx.fillStyle = 'rgba(255,235,170,' + (tr.life / 0.3 * 0.45) + ')';
+      ctx.fillRect(ts.x - 1, ts.y - 1, 2, 2);
+    }
+
+    // Ángulo con componente vertical de parábola
+    const angle = Math.atan2((this.vy || 0) - arcY * 0.8, this.vx || 1);
+    const civName = this.owner === 'player'
+      ? (this.game.player ? this.game.player.civName : 'blue')
+      : (this.game.ai ? this.game.ai.civName : 'red');
+    const fletchColor = (Sprites.civs && Sprites.civs[civName]) ? Sprites.civs[civName].color : '#4060a0';
+
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(angle);
+    // Astil de madera
+    ctx.fillStyle = '#9c6834';
+    ctx.fillRect(-6 * sc, -1, 11 * sc, 2);
+    // Punta metálica
+    ctx.fillStyle = '#eef4fa';
+    ctx.fillRect(4 * sc, -1.5 * sc, 3 * sc, 3 * sc);
+    // Plumaje trasero del color de la civilización
+    ctx.fillStyle = fletchColor;
+    ctx.fillRect(-7 * sc, -2 * sc, 3 * sc, 4 * sc);
+    ctx.restore();
+  };
+
+  // -------------------------------------------------------------------
+  // #6: Variación de estados visuales en edificios (Granjas y Almacenes)
+  // -------------------------------------------------------------------
+  const origBldRenderVisuals = Building.prototype.render;
+  Building.prototype.render = function(ctx, cam){
+    origBldRenderVisuals.call(this, ctx, cam);
+    if(this.dead || this.buildProgress < 1) return;
+    const s = cam.worldToScreen(this.x, this.y);
+    const ts = 32 * cam.zoom;
+    const sz = this.size * ts;
+
+    // Crecimiento visual del cultivo en Granja según progreso de cosecha de aldeanos
+    if(this.type === 'farm'){
+      let maxProg = 0.25;
+      for(const u of this.game.units){
+        if(!u.dead && u.order === 'farm' && u.farmTarget === this){
+          maxProg = Math.max(maxProg, Math.min(1, (u.farmTimer || 0) / 1.2));
+        }
+      }
+      const wave = Math.sin(this.game.elapsed * 2.5 + this.x * 0.1) * 1.2;
+      const stalkH = Math.max(2, Math.round(maxProg * 7 * cam.zoom));
+      const cropColor = maxProg > 0.75 ? '#e6be44' : (maxProg > 0.45 ? '#9ec438' : '#5e962c');
+      ctx.fillStyle = cropColor;
+      for(let row = 0; row < 4; row++){
+        const ry = s.y + sz * (0.24 + row * 0.17);
+        for(let col = 0; col < 5; col++){
+          const rx = s.x + sz * (0.18 + col * 0.15) + wave * (maxProg > 0.5 ? 1 : 0.3);
+          ctx.fillRect(rx, ry - stalkH, Math.max(2, 3 * cam.zoom), stalkH);
+        }
+      }
+    }
+
+    // Pilas proporcionales de recursos en Storage y Town
+    if(this.type === 'storage' || this.type === 'town'){
+      const res = this.owner === 'player' ? this.game.player.resources : this.game.ai.resources;
+      if(res){
+        const sc = cam.zoom;
+        // Pilas de troncos (Madera)
+        const woodStacks = Math.min(4, Math.floor(res[RES.WOOD] / 120));
+        for(let i = 0; i < woodStacks; i++){
+          ctx.fillStyle = '#7a4820';
+          ctx.fillRect(s.x + 3 * sc, s.y + sz - (6 + i * 3) * sc, 8 * sc, 2.5 * sc);
+          ctx.fillStyle = '#c8965a';
+          ctx.fillRect(s.x + 3 * sc, s.y + sz - (6 + i * 3) * sc, 2 * sc, 2 * sc);
+        }
+        // Sacos de grano (Alimento)
+        const foodStacks = Math.min(3, Math.floor(res[RES.FOOD] / 150));
+        for(let i = 0; i < foodStacks; i++){
+          ctx.fillStyle = '#d8be88';
+          ctx.fillRect(s.x + sz - (11 - i * 2) * sc, s.y + sz - (6 + i * 3) * sc, 5 * sc, 4 * sc);
+        }
+        // Lingotes brillantes (Oro)
+        const goldStacks = Math.min(3, Math.floor(res[RES.GOLD] / 120));
+        for(let i = 0; i < goldStacks; i++){
+          ctx.fillStyle = '#f4c840';
+          ctx.fillRect(s.x + sz * 0.42 + i * 3 * sc, s.y + sz - 5 * sc, 3 * sc, 2.5 * sc);
+        }
+      }
+    }
+  };
+
+  // -------------------------------------------------------------------
+  // #7: Iluminación dinámica de antorchas, fogatas y explosiones de noche
+  // -------------------------------------------------------------------
+  const origDayNight = Game.prototype.renderDayNightOverlay;
+  Game.prototype.renderDayNightOverlay = function(ctx, cam, w, h){
+    origDayNight.call(this, ctx, cam, w, h);
+    const cycleTime = 120;
+    const phase = (this.elapsed % cycleTime) / cycleTime;
+    if(phase <= 0.42 || phase >= 0.96) return;
+
+    const nightStrength = phase < 0.5 ? (phase - 0.42) / 0.08
+                        : phase > 0.9 ? (0.96 - phase) / 0.06 : 1;
+    const flicker = 0.92 + 0.08 * Math.sin(this.elapsed * 14);
+    const vis = cam.visibleTiles;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    const drawLightHalo = (wx, wy, rad, r, g, b, alpha) => {
+      const s = cam.worldToScreen(wx, wy);
+      const sr = rad * cam.zoom * flicker;
+      const grad = ctx.createRadialGradient(s.x, s.y, 1, s.x, s.y, sr);
+      grad.addColorStop(0, `rgba(${r},${g},${b},${alpha * nightStrength})`);
+      grad.addColorStop(0.5, `rgba(${r},${g},${b},${alpha * 0.4 * nightStrength})`);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, sr, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
+    for(const b of this.buildings){
+      if(b.dead) continue;
+      if(b.tileX < vis.x0 - 3 || b.tileX > vis.x1 + 3 || b.tileY < vis.y0 - 3 || b.tileY > vis.y1 + 3) continue;
+      if(b.owner === 'enemy' && !this.fog.isVisible(b.tileX, b.tileY)) continue;
+      if(b.type === 'tower' || b.type === 'smith' || b.type === 'town' || b.isConstructing){
+        const r = b.type === 'smith' ? 68 : 54;
+        drawLightHalo(b.cx, b.cy, r, 255, 175, 75, 0.34);
+      }
+    }
+
+    for(const ef of this.effects){
+      if(ef.dead) continue;
+      if(ef instanceof ExplosionEffect){
+        drawLightHalo(ef.x, ef.y, ef.radius * 2.2, 255, 150, 50, 0.55);
+      }
+    }
+
+    for(const p of this.projectiles){
+      if(p.dead) continue;
+      if(p instanceof CatapultProjectile){
+        drawLightHalo(p.x, p.y - (p.arcOffset || 0), 34, 255, 140, 45, 0.45);
+      }
+    }
+
+    ctx.restore();
+  };
+
+  // -------------------------------------------------------------------
+  // #8: Indicadores visuales de órdenes y rutas en el mapa (Waypoints)
+  // -------------------------------------------------------------------
+  Game.prototype.renderOrderWaypoints = function(ctx, cam){
+    if(!this.selection || this.selection.length === 0) return;
+    const showAll = this.keys && this.keys.has('shift');
+
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.lineDashOffset = -(this.elapsed * 18) % 16;
+    ctx.lineWidth = 1.5;
+
+    for(const u of this.selection){
+      if(!(u instanceof Unit) || u.dead || u.owner !== 'player') continue;
+      if(!showAll && u.order === 'idle') continue;
+
+      let destX = null, destY = null, color = '#40e060';
+      if(u.order === 'attack' || u.order === 'attackmove'){
+        color = '#ff4848';
+      } else if(u.order === 'gather' || u.order === 'returning' || u.order === 'farm'){
+        color = '#f0c840';
+      } else if(u.order === 'patrol'){
+        color = '#50c8ff';
+      }
+
+      const startS = cam.worldToScreen(u.x + 8, u.y + 8);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(startS.x, startS.y);
+
+      if(u.order === 'patrol' && u.patrolPoints && u.patrolPoints.length > 0){
+        for(const pt of u.patrolPoints){
+          const ps = cam.worldToScreen(pt.x, pt.y);
+          ctx.lineTo(ps.x, ps.y);
+        }
+        ctx.stroke();
+        for(const pt of u.patrolPoints){
+          const ps = cam.worldToScreen(pt.x, pt.y);
+          ctx.fillRect(ps.x - 3, ps.y - 3, 6, 6);
+        }
+        continue;
+      }
+
+      if(u.path && u.path.length > u.pathIdx){
+        for(let i = u.pathIdx; i < u.path.length; i++){
+          const wp = u.path[i];
+          const ps = cam.worldToScreen(wp.x * 32 + 16, wp.y * 32 + 16);
+          ctx.lineTo(ps.x, ps.y);
+          destX = ps.x; destY = ps.y;
+        }
+      } else if(u.target && !u.target.dead){
+        const ps = cam.worldToScreen(u.target.cx, u.target.cy);
+        ctx.lineTo(ps.x, ps.y);
+        destX = ps.x; destY = ps.y;
+      } else if(u.targetPos){
+        const ps = cam.worldToScreen(u.targetPos.x, u.targetPos.y);
+        ctx.lineTo(ps.x, ps.y);
+        destX = ps.x; destY = ps.y;
+      }
+
+      ctx.stroke();
+      if(destX !== null && destY !== null){
+        ctx.fillRect(destX - 3, destY - 3, 6, 6);
+      }
+    }
+    ctx.restore();
+  };
+
+  // -------------------------------------------------------------------
+  // #9: Animación de tala y caída de árboles/vetas agotadas
+  // -------------------------------------------------------------------
+  class ResourceCollapseEffect {
+    constructor(x, y, type, variant){
+      this.x = x;
+      this.y = y;
+      this.type = type;
+      this.variant = variant || 0;
+      this.life = 0.75;
+      this.maxLife = 0.75;
+      this.dead = false;
+      this.fallDir = Math.random() < 0.5 ? -1 : 1;
+    }
+    get cx(){ return this.x + 16; }
+    get cy(){ return this.y + 16; }
+    update(dt){
+      this.life -= dt;
+      if(this.life <= 0) this.dead = true;
+    }
+    render(ctx, cam){
+      const s = cam.worldToScreen(this.x, this.y);
+      const ts = 32 * cam.zoom;
+      const prog = 1 - Math.max(0, this.life / this.maxLife);
+      const alpha = Math.max(0, 1 - Math.max(0, (prog - 0.5) * 2));
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if(this.type === 'tree'){
+        const sp = Sprites.get('tree:' + this.variant);
+        ctx.translate(s.x + ts * 0.5, s.y + ts * 0.9);
+        ctx.rotate(this.fallDir * (prog * prog) * (Math.PI * 0.48));
+        if(sp) ctx.drawImage(sp, -ts * 0.5, -ts * 0.9, ts, ts);
+      } else {
+        // Derrumbe de roca / mena / arbusto
+        const squashY = 1 - prog * 0.55;
+        const spreadX = 1 + prog * 0.25;
+        const key = this.type === 'stone' ? ('rock:' + this.variant)
+                  : this.type === 'gold' ? ('ore:' + this.variant) : 'bush:0';
+        const sp = Sprites.get(key);
+        ctx.translate(s.x + ts * 0.5, s.y + ts * 0.9);
+        ctx.scale(spreadX, squashY);
+        if(sp) ctx.drawImage(sp, -ts * 0.5, -ts * 0.9, ts, ts);
+      }
+      ctx.restore();
+    }
+  }
+
+  const origRemoveResource = TileMap.prototype.removeResource;
+  TileMap.prototype.removeResource = function(r){
+    origRemoveResource.call(this, r);
+    if(window.game && r){
+      window.game.effects.push(new ResourceCollapseEffect(r.x * 32, r.y * 32, r.type, r.variant));
+      for(let i = 0; i < 6; i++){
+        const ang = Utils.rand(0, Math.PI * 2);
+        const sp = Utils.rand(18, 45);
+        const col = r.type === 'tree' ? '#5e8830' : r.type === 'gold' ? '#d4af37' : '#968c82';
+        window.game.effects.push(new Particle(r.x * 32 + 16, r.y * 32 + 16, Math.cos(ang) * sp, Math.sin(ang) * sp - 12, 0.55, col, 3));
+      }
+    }
+  };
+
+  // -------------------------------------------------------------------
+  // #10: Decoración ambiental no colisionable (Flora y fauna menor)
+  // -------------------------------------------------------------------
+  Game.prototype.initAmbientWildlife = function(){
+    if(!this.map) return;
+    this._ambientSeed = this.map.seed;
+    this._ambientFlora = [];
+    this._ambientCritters = [];
+    const rng = Utils.makeSeed(this.map.seed + 777);
+
+    // Flora menor: flores silvestres, piedritas y juncos en orillas
+    for(let y = 1; y < this.map.h - 1; y++){
+      for(let x = 1; x < this.map.w - 1; x++){
+        const t = this.map.tiles[this.map.idx(x, y)];
+        if(this.map.resourceMap.has(this.map.idx(x, y))) continue;
+        const nearWater = this.map.get(x - 1, y) === TILE.WATER || this.map.get(x + 1, y) === TILE.WATER ||
+                          this.map.get(x, y - 1) === TILE.WATER || this.map.get(x, y + 1) === TILE.WATER;
+        if(t !== TILE.WATER && nearWater && rng() < 0.35){
+          this._ambientFlora.push({ kind: 'reed', wx: x * 32 + rng() * 24 + 4, wy: y * 32 + rng() * 24 + 4 });
+        } else if(t === TILE.GRASS && rng() < 0.14){
+          this._ambientFlora.push({
+            kind: 'flower',
+            wx: x * 32 + rng() * 24 + 4,
+            wy: y * 32 + rng() * 24 + 4,
+            color: rng() < 0.5 ? '#f4e050' : (rng() < 0.5 ? '#f4f8ff' : '#e87888')
+          });
+        } else if((t === TILE.DIRT || t === TILE.GRASS) && rng() < 0.08){
+          this._ambientFlora.push({ kind: 'pebble', wx: x * 32 + rng() * 24 + 4, wy: y * 32 + rng() * 24 + 4 });
+        }
+      }
+    }
+
+    // Fauna menor: pájaros y mariposas que huyen al acercarse unidades
+    const critterCount = Math.min(36, Math.floor((this.map.w * this.map.h) / 140));
+    for(let i = 0; i < critterCount; i++){
+      const wx = rng() * (this.map.w - 4) * 32 + 64;
+      const wy = rng() * (this.map.h - 4) * 32 + 64;
+      const isBird = rng() < 0.45;
+      this._ambientCritters.push({
+        type: isBird ? 'bird' : 'butterfly',
+        x: wx, y: wy,
+        vx: (rng() - 0.5) * 18,
+        vy: (rng() - 0.5) * 18,
+        fleeTimer: 0,
+        phase: rng() * Math.PI * 2,
+        color: isBird ? '#5c4028' : (rng() < 0.5 ? '#ffd448' : '#78d8ff')
+      });
+    }
+  };
+
+  Game.prototype.updateAndRenderAmbient = function(ctx, cam, dt){
+    if(!this.map) return;
+    if(!this._ambientFlora || this._ambientSeed !== this.map.seed){
+      this.initAmbientWildlife();
+    }
+    const vis = cam.visibleTiles;
+    const xMin = vis.x0 * 32 - 32, xMax = vis.x1 * 32 + 32;
+    const yMin = vis.y0 * 32 - 32, yMax = vis.y1 * 32 + 32;
+    const sway = Math.sin(this.elapsed * 2.4) * 1.2;
+
+    // Renderizar flora ambiental visible
+    for(const f of this._ambientFlora){
+      if(f.wx < xMin || f.wx > xMax || f.wy < yMin || f.wy > yMax) continue;
+      if(!this.fog.isExplored(Math.floor(f.wx / 32), Math.floor(f.wy / 32))) continue;
+      const s = cam.worldToScreen(f.wx, f.wy);
+      if(f.kind === 'flower'){
+        ctx.fillStyle = '#3f6e22';
+        ctx.fillRect(s.x, s.y, 1.5, 3);
+        ctx.fillStyle = f.color;
+        ctx.fillRect(s.x - 1 + sway * 0.4, s.y - 2, 3, 2);
+      } else if(f.kind === 'reed'){
+        ctx.fillStyle = '#4e7c28';
+        ctx.fillRect(s.x + sway, s.y - 5, 1.5, 6);
+        ctx.fillRect(s.x + 3 + sway, s.y - 4, 1.5, 5);
+        ctx.fillStyle = '#7a5228';
+        ctx.fillRect(s.x + sway, s.y - 6, 2, 2);
+      } else {
+        ctx.fillStyle = '#888078';
+        ctx.fillRect(s.x, s.y, 3, 2);
+      }
+    }
+
+    // Actualizar y renderizar fauna menor
+    for(const c of this._ambientCritters){
+      if(dt > 0){
+        // Comprobar proximidad de unidades (huyen al acercarse)
+        let fleeDx = 0, fleeDy = 0;
+        for(const u of this.units){
+          if(u.dead) continue;
+          const dx = c.x - u.x, dy = c.y - u.y;
+          const d2 = dx * dx + dy * dy;
+          if(d2 < 46 * 46 && d2 > 0.1){
+            const d = Math.sqrt(d2);
+            fleeDx += dx / d;
+            fleeDy += dy / d;
+          }
+        }
+        if(fleeDx !== 0 || fleeDy !== 0){
+          const len = Math.hypot(fleeDx, fleeDy) || 1;
+          const spd = c.type === 'bird' ? 85 : 48;
+          c.vx = (fleeDx / len) * spd;
+          c.vy = (fleeDy / len) * spd;
+          c.fleeTimer = 1.4;
+        } else if(c.fleeTimer > 0){
+          c.fleeTimer -= dt;
+        } else {
+          c.vx += Math.sin(this.elapsed * 1.7 + c.phase) * 8 * dt;
+          c.vy += Math.cos(this.elapsed * 1.3 + c.phase) * 8 * dt;
+          const maxSpd = c.type === 'bird' ? 20 : 12;
+          const sp = Math.hypot(c.vx, c.vy);
+          if(sp > maxSpd){ c.vx = c.vx / sp * maxSpd; c.vy = c.vy / sp * maxSpd; }
+        }
+        c.x = Utils.clamp(c.x + c.vx * dt, 32, (this.map.w - 1) * 32);
+        c.y = Utils.clamp(c.y + c.vy * dt, 32, (this.map.h - 1) * 32);
+      }
+
+      if(c.x < xMin || c.x > xMax || c.y < yMin || c.y > yMax) continue;
+      if(!this.fog.isVisible(Math.floor(c.x / 32), Math.floor(c.y / 32))) continue;
+
+      const s = cam.worldToScreen(c.x, c.y);
+      const wing = Math.sin(this.elapsed * (c.fleeTimer > 0 ? 26 : 14) + c.phase);
+      const alt = c.fleeTimer > 0 ? 8 : (c.type === 'butterfly' ? 4 : 1);
+      // Sombra en el suelo
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.fillRect(s.x - 1, s.y + 3, 3, 1.5);
+      // Cuerpo y alas pixel-art
+      ctx.fillStyle = c.color;
+      if(c.type === 'bird'){
+        ctx.fillRect(s.x - 2, s.y - alt, 4, 2);
+        ctx.fillRect(s.x - 3, s.y - alt + (wing > 0 ? -2 : 1), 2, 2);
+        ctx.fillRect(s.x + 1, s.y - alt + (wing > 0 ? -2 : 1), 2, 2);
+      } else {
+        ctx.fillRect(s.x - 2, s.y - alt + (wing > 0 ? -1 : 0), 2, 2);
+        ctx.fillRect(s.x + 1, s.y - alt + (wing > 0 ? -1 : 0), 2, 2);
+      }
+    }
+  };
+
+  // Enganchar #8 y #10 dentro de Game.prototype.render sin romper las capas existentes
+  const origGameUpdate = Game.prototype.update;
+  Game.prototype.update = function(dt){
+    this._lastFrameDt = dt;
+    origGameUpdate.call(this, dt);
+  };
+
+  const origRenderAmbientParticles = Game.prototype.renderAmbientParticles;
+  Game.prototype.renderAmbientParticles = function(ctx, cam){
+    this.updateAndRenderAmbient(ctx, cam, this.paused ? 0 : (this._lastFrameDt || 0));
+    this.renderOrderWaypoints(ctx, cam);
+    origRenderAmbientParticles.call(this, ctx, cam);
+  };
+})();
+
 
 // =====================================================================
 // BOOTSTRAP
