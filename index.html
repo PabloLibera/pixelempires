@@ -927,9 +927,9 @@ const BLD={
 const BLD_INFO={
   town:    {name:'Centro Urbano',cost:[0,0,0,0],hp:2400,size:3,time:60,pop:10,buildable:false,age:0,
             desc:'Centro de tu civilización. Entrena aldeanos.'},
-  house:   {name:'Casa',cost:[30,0,0,0],hp:600,size:1,time:15,pop:5,buildable:true,age:0,
+  house:   {name:'Casa',cost:[30,0,0,0],hp:600,size:2,time:15,pop:5,buildable:true,age:0,
             desc:'Aumenta la población máxima en 5.'},
-  barracks:{name:'Cuartel',cost:[150,0,0,0],hp:1200,size:2,time:30,pop:0,buildable:true,age:0,
+  barracks:{name:'Cuartel',cost:[150,0,0,0],hp:1200,size:4,time:30,pop:0,buildable:true,age:0,
             desc:'Entrena unidades militares de infantería.'},
   range:   {name:'Campo de Tiro',cost:[100,50,0,0],hp:1000,size:2,time:30,pop:0,buildable:true,age:1,
             desc:'Entrena arqueros.'},
@@ -937,7 +937,7 @@ const BLD_INFO={
             desc:'Entrena caballería.'},
   farm:    {name:'Granja',cost:[0,60,0,0],hp:200,size:2,time:20,pop:0,buildable:true,age:0,
             desc:'Produce alimentos.'},
-  storage: {name:'Almacén',cost:[100,0,0,0],hp:800,size:2,time:25,pop:0,buildable:true,age:0,
+  storage: {name:'Almacén',cost:[100,0,0,0],hp:800,size:4,time:25,pop:0,buildable:true,age:0,
             desc:'Punto de descarga de recursos.'},
   tower:   {name:'Torre',cost:[50,0,125,0],hp:1000,size:1,time:30,pop:0,buildable:true,age:1,
             desc:'Defensa automática con flechas.'},
@@ -945,7 +945,7 @@ const BLD_INFO={
             desc:'Bloquea paso de unidades.'},
   market:  {name:'Mercado',cost:[100,0,0,100],hp:800,size:2,time:30,pop:0,buildable:true,age:1,
             desc:'Intercambio de recursos.'},
-  smith:   {name:'Herrería',cost:[150,0,0,100],hp:1000,size:2,time:30,pop:0,buildable:true,age:0,
+  smith:   {name:'Herrería',cost:[150,0,0,100],hp:1000,size:4,time:30,pop:0,buildable:true,age:0,
             desc:'Investiga mejoras militares y económicas.'},
   hospital:{name:'Hospital',cost:[120,80,0,40],hp:900,size:2,time:35,pop:0,buildable:true,age:1,
             desc:'Entrena médicos que curan unidades aliadas.'}
@@ -1371,17 +1371,19 @@ const Sprites = (()=>{
   // 16 px por casilla (misma rejilla que las unidades; se dibujan a 2x en el mundo).
   // Cada edificio es un volumen: fachada frontal + cara lateral derecha + cubierta a 45°
   // (profundidad = mitad de la huella). Todas las aristas son paralelas: sin punto de fuga.
-  // Altura visual = 2x la huella; la base del sprite coincide con el borde inferior de la huella,
-  // así la ocupación (casillas) y el gameplay no cambian.
-  const BLD_PX=16,OFF8=[[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]];
-  // n: casillas · h: altura de fachada · rise: alero→cumbrera (tejado a dos aguas) · top: margen para el asta
+  // La base del sprite coincide con el borde inferior de la huella (la ocupación no cambia).
+  // Contorno negro de 2 px alrededor de todo el sprite (margen de 2 px en el canvas).
+  const BLD_PX=16,BLD_MARGIN=2,BLD_OUTLINE='#140d06';
+  const OFF13=[];                     // desplazamientos para un contorno grueso de 2 px (esquinas redondeadas)
+  for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++)if(Math.abs(dx)+Math.abs(dy)<=2)OFF13.push([dx,dy]);
+  // n: casillas (de BLD_INFO) · h: altura de fachada · rise: alero→cumbrera (tejado a dos aguas) · top: margen para el asta
   const BLD_GEO={
-    house:{n:1,h:16,rise:11},tower:{n:1,h:40,top:6},wall:{n:1,h:10,walk:6,straight:true},
-    barracks:{n:2,h:48,top:6},range:{n:2,h:32,rise:23,top:6},stable:{n:2,h:32,rise:23,top:6},farm:{n:2,flat:true},
-    storage:{n:2,h:32,rise:23},market:{n:2,h:24,rise:15},smith:{n:2,h:32,rise:23},hospital:{n:2,h:48},
+    house:{n:BLD_INFO.house.size,h:32,rise:23},tower:{n:1,h:40,top:6},wall:{n:1,h:10,walk:6,straight:true},
+    barracks:{n:BLD_INFO.barracks.size,h:64,top:6},range:{n:2,h:32,rise:23,top:6},stable:{n:2,h:32,rise:23,top:6},farm:{n:2,flat:true},
+    storage:{n:BLD_INFO.storage.size,h:56,rise:25},market:{n:2,h:24,rise:15},smith:{n:BLD_INFO.smith.size,h:56,rise:25},hospital:{n:2,h:48},
     town:{n:3,h:40,rise:19,towerH:72,top:6}
   };
-  // Dimensiones del sprite (px de sprite) para un tipo y una fase de obra
+  // Dimensiones del contenido del sprite (px de sprite) para un tipo y una fase de obra
   function bldDims(type,built=1){
     const g=BLD_GEO[type],fp=g.n*BLD_PX,top=g.top||0;
     if(built<0.5)return{w:fp,dd:0,h:0,rise:0,hd:0,top:0,sh:fp,fp,found:true};
@@ -1391,10 +1393,11 @@ const Sprites = (()=>{
     const sh=Math.max(rise?h+rise+hd+1:h+dd,towerH+dd)+top;
     return{w:fp,dd,h,rise,hd,top,sh,fp,towerH};
   }
-  // Asta de la bandera (px de sprite desde la esquina superior izquierda) y largo visible bajo la tela
-  const BLD_MAST={town:{x:3,y:0,pole:4},tower:{x:7,y:0,pole:4},barracks:{x:27,y:0,pole:0},range:{x:9,y:0,pole:1},stable:{x:30,y:0,pole:1}};
-  // Chimenea (px de sprite) de donde sale el humo
-  const BLD_CHIMNEY={barracks:[24,13],smith:[25,4],town:[45,4]};
+  // Asta de la bandera (px de contenido desde su esquina superior izquierda) y largo visible bajo la tela
+  const BLD_MAST={town:{x:3,y:0,pole:4},tower:{x:7,y:0,pole:4},barracks:{x:56,y:0,pole:0},range:{x:9,y:0,pole:1},stable:{x:30,y:0,pole:1}};
+  // Chimenea (px de contenido) de donde sale el humo · foco de luz de la forja (px de contenido)
+  const BLD_CHIMNEY={barracks:[47,13],smith:[48,4],town:[45,4]};
+  const BLD_LIGHT={smith:[13,90]};
   let curWin=null;   // ventanas registradas durante el dibujo (para el resplandor nocturno)
 
   function bldPalette(type,civ){
@@ -1407,7 +1410,7 @@ const Sprites = (()=>{
       door:'#341c0c',doorL:'#5a3818',win:'#343c48',winL:'#6a7688',
       wood,woodD:'#543416',woodL:'#b47b44',stone,stoneD:'#7d7062',stoneL:'#d2c6b8'};
   }
-  // --- Primitivas (todo el color pasa por F() para la pasada de contorno) ---
+  // --- Primitivas (todo el color pasa por F()) ---
   function texMasonry(g,F,x,y,w,h,c){ // mampostería: hiladas de 2 px, juntas verticales alternadas
     for(let ry=y+2;ry<y+h;ry+=2){F(c);g.fillRect(x,ry,w,1);const off=((ry>>1)&1)?2:0;for(let rx=x+off;rx<x+w;rx+=4)g.fillRect(rx,ry-1,1,1);}
   }
@@ -1429,6 +1432,14 @@ const Sprites = (()=>{
   function chimney(g,F,P,x,y,w,h){ // chimenea de piedra sobre el tejado
     F('#140d06');g.fillRect(x-1,y-1,w+2,h+1);F(P.stone);g.fillRect(x,y,w-1,h);F(P.stoneD);g.fillRect(x+w-1,y,1,h);
     F(P.stoneL);g.fillRect(x,y,w-1,1);F('#2a2018');g.fillRect(x+1,y,w-3,1);
+  }
+  function crate(g,F,P,x,y,w,h){ // caja de madera
+    F('#140d06');g.fillRect(x-1,y-1,w+2,h+1);F(P.woodL);g.fillRect(x,y,w,h);F(P.woodD);g.fillRect(x+1,y+1,w-2,1);
+    F(P.woodD);g.fillRect(x+(w>>1),y+1,1,h-1);
+  }
+  function barrel(g,F,P,x,y,w,h){ // barril con flejes
+    F('#140d06');g.fillRect(x-1,y-1,w+2,h+1);F('#8a5a30');g.fillRect(x,y,w,h);F(P.woodL);g.fillRect(x+1,y+1,1,h-2);
+    F('#6a6a72');g.fillRect(x,y+2,w,1);g.fillRect(x,y+h-3,w,1);
   }
   // Almenas: bloques de 2 px sobre el borde frontal de la cubierta y escalonados en el lateral
   function merlons(g,F,c,x,y,w,dd){
@@ -1465,9 +1476,9 @@ const Sprites = (()=>{
     const c=civ.color2||'#f0c060';
     for(let i=0;i<8;i++){F(shade(c,1.3));g.fillRect(x+i,y+1,1,1);F(c);g.fillRect(x+i,y+2,1,1);F(shade(c,0.55));g.fillRect(x+i,y+3,1,1);F('#140d06');g.fillRect(x+i,y+4,1,1);}
   }
-  // --- Forma completa de cada edificio (9 pasadas: 8 desplazamientos = contorno + pasada real) ---
-  function bldShape(g,type,civ,D,P,built,noFlag,col){
-    const F=c=>{g.fillStyle=col||c;};
+  // --- Forma completa de cada edificio (una sola pasada; el contorno se genera aparte) ---
+  function bldShape(g,type,civ,D,P,built,noFlag){
+    const F=c=>{g.fillStyle=c;};
     const {w,dd,h,rise,hd}=D,yb=D.sh,fp=D.fp,yE=yb-h,half=built<1&&!D.found;
     if(D.found){ // Cimentación: huella excavada, piedras en las esquinas y estaquillas
       F('#6a4818');g.fillRect(0,0,fp,fp);
@@ -1490,9 +1501,9 @@ const Sprites = (()=>{
       if(D.straight){F(P.front);g.fillRect(0,yb-h,w,h);F(P.woodL);for(let i=2;i<w;i+=5)g.fillRect(i,yb-h,1,h);}
       else{
         flatBox(g,F,P,0,yb,w,h,dd,P.woodD,P.wood);
-        F(P.woodL);for(let i=2;i<w;i+=6)g.fillRect(i,yE,1,h);            // postes del andamio
         if(type==='house'||type==='hospital'||type==='smith'||type==='town'||type==='barracks'||type==='tower')texMasonry(g,F,0,yE+1,w,h-1,P.dark);
         else texPlanks(g,F,0,yE+1,w,h-1,P.woodD);
+        F(P.woodL);for(let i=2;i<w;i+=6)g.fillRect(i,yE,1,h);            // postes del andamio
         F(P.wood);g.fillRect(0,yE+3,w,1);g.fillRect(0,yE+3+(h>>1),w,1); // largueros
         F(P.dark);g.fillRect(0,yb-1,w,1);
         banner(g,F,P,3,yE+2,3,5);
@@ -1500,12 +1511,15 @@ const Sprites = (()=>{
       return;
     }
     switch(type){
-      case 'house':{ // casa de entramado con tejado a dos aguas y chimenea
+      case 'house':{ // casa de entramado (2×2) con tejado a dos aguas y chimenea
         gableBox(g,F,P,0,yb,w,h,dd,rise,P.roof,P.roofD,P.roofL);
-        F(P.woodD);g.fillRect(0,yE+1,1,h-2);g.fillRect(w-1,yE+1,1,h-2);g.fillRect(5,yE+1,1,h-2);g.fillRect(10,yE+1,1,h-2);
-        F(P.wood);g.fillRect(0,yb-2,w,2);
-        door(g,F,P,6,yb-9,4,9);win(g,F,P,1,yb-11,3,3);win(g,F,P,12,yb-11,3,3);
-        chimney(g,F,P,12,2,3,5);
+        F(P.woodD);for(const bx of [8,23])g.fillRect(bx,yE+1,1,h-3);     // vigas verticales
+        F(P.woodD);g.fillRect(0,yE+10,w,1);                            // viga entre plantas
+        F(P.wood);g.fillRect(0,yb-2,w,2);                              // zócalo
+        door(g,F,P,13,yb-14,6,14);
+        win(g,F,P,3,yE+15,4,4);win(g,F,P,25,yE+15,4,4);
+        win(g,F,P,3,yE+3,4,4);win(g,F,P,25,yE+3,4,4);
+        chimney(g,F,P,22,2,3,6);
         break;}
       case 'tower':{ // torre de piedra almenada con tea y asta
         flatBox(g,F,P,0,yb,w,h,dd,P.light,P.front);
@@ -1524,16 +1538,20 @@ const Sprites = (()=>{
         F(P.light);g.fillRect(0,td,w,2);for(let i=3;i<w;i+=4){F(P.stoneD);g.fillRect(i,td,1,1);}
         F(P.dark);g.fillRect(0,td-1,w,1);
         break;}
-      case 'barracks':{ // cuartel de piedra: terrado almenado, estandartes y chimenea
+      case 'barracks':{ // cuartel de piedra (4×4): terrado almenado, dos plantas, estandartes y chimenea
         flatBox(g,F,P,0,yb,w,h,dd,P.light,P.front);
         texMasonry(g,F,0,yE,w,h,P.stoneD);
         for(let j=0;j<dd;j++)sideStone(g,F,P,w+j,yb-h-j,yb-j,j);
         merlons(g,F,P.light,0,yb-h-1,w,dd);
         F(P.dark);g.fillRect(0,yb-h-1,w,1);
-        door(g,F,P,13,yb-14,6,14);
-        win(g,F,P,7,yb-32,3,3);win(g,F,P,22,yb-32,3,3);
-        banner(g,F,P,3,yE+8,4,10);banner(g,F,P,25,yE+8,4,10);
-        chimney(g,F,P,23,14,3,6);
+        F(P.dark);g.fillRect(0,yE+26,w,1);                            // imposta entre plantas
+        door(g,F,P,27,yb-22,10,22);
+        win(g,F,P,12,yE+14,4,4);win(g,F,P,48,yE+14,4,4);
+        win(g,F,P,22,yE+15,2,6);win(g,F,P,40,yE+15,2,6);               // aspilleras
+        win(g,F,P,12,yE+36,4,4);win(g,F,P,48,yE+36,4,4);
+        banner(g,F,P,4,yE+10,6,14);banner(g,F,P,54,yE+10,6,14);
+        banner(g,F,P,29,yE+36,6,6);                                   // escudo sobre la puerta
+        chimney(g,F,P,46,14,4,8);
         putMast();
         break;}
       case 'range':{ // campo de tiro: nave de madera, diana y haz de flechas
@@ -1553,13 +1571,15 @@ const Sprites = (()=>{
         F(P.woodD);g.fillRect(25,yb-12,1,10);g.fillRect(24,yb-9,5,1);F(P.woodL);g.fillRect(25,yb-11,1,1);   // pesebre
         putMast();
         break;}
-      case 'storage':{ // almacén: puerta grande, cajas y barril
+      case 'storage':{ // almacén (4×4): puerta de carro, cajas apiladas, barriles y sacos
         gableBox(g,F,P,0,yb,w,h,dd,rise,P.roof,P.roofD,P.roofL);
         texPlanks(g,F,0,yE+1,w,h-1,P.woodD);F(P.woodD);g.fillRect(0,yb-2,w,2);
-        door(g,F,P,12,yb-16,8,16);
-        F('#140d06');g.fillRect(3,yb-6,5,5);F(P.woodL);g.fillRect(4,yb-5,3,3);F(P.woodD);g.fillRect(5,yb-5,1,3);   // caja
-        F('#140d06');g.fillRect(24,yb-7,4,6);F('#8a5a30');g.fillRect(25,yb-6,2,4);F(P.woodD);g.fillRect(25,yb-5,2,1);   // barril
-        F(P.woodL);g.fillRect(3,yb-9,3,3);F(P.woodD);g.fillRect(4,yb-9,1,3);   // caja alta
+        F(P.woodD);g.fillRect(0,yE+9,w,1);                            // viga
+        door(g,F,P,26,yb-22,12,22);
+        crate(g,F,P,6,yb-9,8,7);crate(g,F,P,8,yb-14,5,5);
+        crate(g,F,P,44,yb-8,8,6);crate(g,F,P,46,yb-12,4,4);
+        barrel(g,F,P,55,yb-11,6,9);
+        F('#140d06');g.fillRect(14,yb-6,8,5);F('#d8be88');g.fillRect(15,yb-5,6,3);F('#b09860');g.fillRect(17,yb-5,1,3);   // saco
         break;}
       case 'market':{ // mercado: toldo a rayas, mostrador y género
         gableBox(g,F,P,0,yb,w,h,dd,rise,P.roof,P.roofD,P.roofL,'#f4eed8');
@@ -1571,14 +1591,15 @@ const Sprites = (()=>{
         F('#d83030');g.fillRect(10,yE+2,2,2);F('#f0c040');g.fillRect(26,yE+2,2,2);
         F(P.wood);g.fillRect(0,yb-1,w,1);
         break;}
-      case 'smith':{ // herrería: tejado de pizarra, chimenea y forja encendida
+      case 'smith':{ // herrería (4×4): tejado de pizarra, forja encendida, yunque y chimenea
         gableBox(g,F,P,0,yb,w,h,dd,rise,'#5a6068','#3e434a','#7c838c');
         texMasonry(g,F,0,yE+1,w,h-1,P.stoneD);
-        door(g,F,P,14,yb-14,6,14);
-        F('#140d06');g.fillRect(4,yb-9,6,6);F('#1c1410');g.fillRect(5,yb-8,4,4);F('#ff7020');g.fillRect(6,yb-6,2,2);F('#ffc040');g.fillRect(6,yb-7,2,1);   // forja
-        F('#140d06');g.fillRect(24,yb-7,4,4);F('#8a8a92');g.fillRect(25,yb-6,2,2);   // yunque
-        banner(g,F,P,23,yE+4,4,8);
-        chimney(g,F,P,24,4,4,8);
+        door(g,F,P,42,yb-20,10,20);
+        F('#140d06');g.fillRect(6,yb-14,14,12);F('#1c1410');g.fillRect(7,yb-13,12,10);   // forja
+        F('#ff7020');g.fillRect(9,yb-8,8,4);F('#ffc040');g.fillRect(10,yb-10,4,2);F('#ffe080');g.fillRect(12,yb-7,2,1);
+        F('#140d06');g.fillRect(26,yb-7,8,5);F('#8a8a92');g.fillRect(27,yb-6,6,2);F('#8a8a92');g.fillRect(29,yb-4,2,1);F('#6a6a72');g.fillRect(26,yb-3,8,1);   // yunque
+        banner(g,F,P,55,yE+8,6,12);
+        chimney(g,F,P,46,4,6,10);
         break;}
       case 'hospital':{ // hospital: muros blancos, terrado con cruz roja
         flatBox(g,F,P,0,yb,w,h,dd,'#eef1f6','#ccd4de');
@@ -1610,15 +1631,23 @@ const Sprites = (()=>{
         break;}
     }
   }
-  // Dibuja un edificio en su canvas (dimensiones de bldDims). noFlag: sin tela (se anima encima)
+  // Dibuja un edificio en su canvas (bldDims + 2·BLD_MARGIN): forma en un canvas auxiliar,
+  // silueta estampada en 13 posiciones = contorno negro de 2 px, y encima la forma.
+  // noFlag: sin tela (se anima encima). Las ventanas se registran en WINDOWS[type].
   function drawBuilding(ctx,type,civ,built=1,noFlag=false){
-    const D=bldDims(type,built),P=bldPalette(type,civ);
-    ctx.clearRect(0,0,ctx.canvas.width,ctx.canvas.height);
-    for(const[dx,dy]of OFF8){ctx.save();ctx.translate(dx,dy);bldShape(ctx,type,civ,D,P,built,noFlag,'#140d06');ctx.restore();}
-    curWin=[];bldShape(ctx,type,civ,D,P,built,noFlag,null);
-    if(built>=1)WINDOWS[type]=curWin;
+    const D=bldDims(type,built),P=bldPalette(type,civ),w=D.w+D.dd,h=D.sh,W=w+2*BLD_MARGIN,H=h+2*BLD_MARGIN;
+    if(ctx.canvas.width!==W||ctx.canvas.height!==H){ctx.canvas.width=W;ctx.canvas.height=H;}
+    const tmp=make(w,h);curWin=built>=1?[]:null;
+    bldShape(tmp.ctx,type,civ,D,P,built,noFlag);
+    const silh=make(w,h);silh.ctx.drawImage(tmp.c,0,0);silh.ctx.globalCompositeOperation='source-in';
+    silh.ctx.fillStyle=BLD_OUTLINE;silh.ctx.fillRect(0,0,w,h);
+    ctx.clearRect(0,0,W,H);
+    for(const[dx,dy]of OFF13)ctx.drawImage(silh.c,BLD_MARGIN+dx,BLD_MARGIN+dy);
+    ctx.drawImage(tmp.c,BLD_MARGIN,BLD_MARGIN);
+    if(built>=1)WINDOWS[type]=curWin.map(([x,y,ww,hh])=>[x+BLD_MARGIN,y+BLD_MARGIN,ww,hh]);
     curWin=null;
   }
+
   function drawTree(ctx,variant=0){
     const outline='#140d06';ctx.clearRect(0,0,16,16);
     rect(ctx,6,9,4,5,outline);rect(ctx,7,9,2,5,'#6b4226');
@@ -1689,13 +1718,13 @@ const Sprites = (()=>{
     const sp=cache[key('bld',type,'blue','nf')],D=bldDims(type);
     if(!sp)return null;
     const {c,ctx:g}=make(sp.width,sp.height),rng=Utils.makeSeed(sp.width*13+tier*101);
-    const fx=type==='town'?8:0,fw=type==='town'?sp.width-24-8:D.w;
-    const top=D.h?sp.height-D.h-((D.towerH?0:0))-Math.round(D.h*0.35):Math.round(sp.height*0.3);
-    const n=tier===1?4:7;
+    const base=sp.height-BLD_MARGIN,fx=sp.ox+(type==='town'?8:0),fw=type==='town'?sp.width-2*sp.ox-16:D.w;
+    const top=base-(D.h?Math.round(D.h*0.7):Math.round(D.fp*0.55)),span=base-3-top;
+    const n=(3+(D.w>>4))*(tier===1?1:2);
     for(let i=0;i<n;i++){
-      let x=Math.round(fx+fw*0.15+rng()*fw*0.7),y=Math.round(top+rng()*(sp.height-4-top)*0.6);
+      let x=Math.round(fx+fw*0.12+rng()*fw*0.76),y=Math.round(top+rng()*span*0.55);
       const len=5+Math.floor(rng()*6);
-      for(let s=0;s<len;s++){
+      for(let s2=0;s2<len;s2++){
         g.fillStyle='rgba(18,10,4,0.8)';g.fillRect(x,y,1,2);
         g.fillStyle='rgba(255,255,255,0.12)';g.fillRect(x+1,y,1,1);
         x+=Math.round((rng()-0.5)*4);y+=1+Math.round(rng());
@@ -1703,20 +1732,25 @@ const Sprites = (()=>{
     }
     if(tier===2){
       g.fillStyle='rgba(10,6,3,0.42)';
-      for(let i=0;i<5;i++)g.fillRect(Math.round(fx+fw*0.2+rng()*fw*0.6),Math.round(top+rng()*(sp.height-top)*0.6),3,2);
+      for(let i=0;i<4+(D.w>>4);i++)g.fillRect(Math.round(fx+fw*0.2+rng()*fw*0.6),Math.round(top+rng()*span*0.6),3,2);
     }
     cache[k]=c;return c;
   }
-  // Posición del asta (px de sprite respecto a la esquina superior izquierda de la huella) y chimenea (px de mundo)
+  // Posición del asta (px de sprite desde la esquina superior izquierda de la huella), chimenea y forja (px de mundo)
   function flagPos(type){
     const m=BLD_MAST[type],sp=cache[key('bld',type,'blue','nf')];
     if(!m||!sp)return null;
-    return {x:m.x+1,y:m.y-sp.oy,pole:m.pole};
+    return {x:m.x+1-sp.ox,y:m.y-sp.oy,pole:m.pole};
   }
   function chimneyPos(type){
     const c=BLD_CHIMNEY[type],sp=cache[key('bld',type,'blue','nf')];
     if(!c||!sp)return null;
-    return {x:(c[0]+1)*2,y:(c[1]-sp.oy)*2};
+    return {x:(c[0]+1-sp.ox)*2,y:(c[1]-sp.oy)*2};
+  }
+  function lightPos(type){
+    const c=BLD_LIGHT[type],sp=cache[key('bld',type,'blue','nf')];
+    if(!c||!sp)return null;
+    return {x:(c[0]-sp.ox)*2,y:(c[1]-sp.oy)*2};
   }
   // Silueta de un sprite en un color (contorno del objetivo bajo el cursor)
   const silCache=new Map();
@@ -1757,8 +1791,11 @@ const Sprites = (()=>{
       for(const civN in civs){
         // Cada sprite lleva su ancla: oy = px de sprite desde su borde superior hasta el borde superior de
         // la huella (la base del sprite es el borde inferior de la huella)
-        const mk=(built,nf)=>{const D=bldDims(b,built),{c,ctx:cc}=make(D.w+D.dd,D.sh);drawBuilding(cc,b,civs[civN],built,nf);volume(cc,c.width,c.height,0.7);
-          c.oy=c.height-D.fp;return c;};
+        // Cada sprite lleva su ancla: ox/oy = px de canvas desde su esquina superior izquierda hasta la
+        // esquina superior izquierda de la huella (la base del contenido es el borde inferior de la huella)
+        const mk=(built,nf)=>{const D=bldDims(b,built),{c,ctx:cc}=make(D.w+D.dd+2*BLD_MARGIN,D.sh+2*BLD_MARGIN);
+          drawBuilding(cc,b,civs[civN],built,nf);volume(cc,c.width,c.height,0.7);
+          c.ox=BLD_MARGIN;c.oy=c.height-BLD_MARGIN-D.fp;return c;};
         cache[key('bld',b,civN)]=mk(1,false);
         // Variante sin tela de bandera (para el mundo: la bandera se anima encima)
         cache[key('bld',b,civN,'nf')]=mk(1,true);
@@ -1791,7 +1828,7 @@ const Sprites = (()=>{
     ctx.imageSmoothingEnabled=false;
     ctx.drawImage(sp,(size-w)>>1,(size-h)>>1,w,h);
   }
-  return {init,get,make,lit,cracks,sil,flagPos,chimneyPos,bldDims,hasWindows:t=>!!WINDOWS[t],drawBuilding,drawVillager,drawMilitia,drawSwordsman,
+  return {init,get,make,lit,cracks,sil,flagPos,chimneyPos,lightPos,bldDims,hasWindows:t=>!!WINDOWS[t],drawBuilding,drawVillager,drawMilitia,drawSwordsman,
     drawArcher,drawCavalry,drawTree,drawRock,drawOre,drawBush,drawIcon,shade,drawFit,
     flag:(civN,f)=>cache[key('flag',civN,f)],
     get civs(){return cache.civs;},get civNames(){return cache.civNames;}};
@@ -3507,7 +3544,7 @@ class Building extends Entity{
   // Centro del resplandor (antorcha/forja/hoguera) según el tipo
   get lightPos(){
     if(this.isBurning)return{x:this.cx,y:this.cy-4};
-    if(this.type==='smith')return{x:this.x+34,y:this.y+42};
+    if(this.type==='smith'){const p=Sprites.lightPos('smith');return{x:this.x+p.x,y:this.y+p.y};}
     if(this.type==='tower')return{x:this.cx,y:this.y+10};
     if(this.type==='town')return this.firePos;
     return{x:this.cx,y:this.cy};
@@ -3706,7 +3743,7 @@ class Building extends Entity{
   // Rectángulo del sprite en pantalla: la base del sprite coincide con el borde inferior de la huella
   spriteRect(cam){
     const sp=this.spriteKey,s=cam.worldToScreen(this.x,this.y),u=2*cam.zoom;
-    return sp?{x:s.x,y:s.y-(sp.oy||0)*u,w:sp.width*u,h:sp.height*u}:{x:s.x,y:s.y,w:this.size*32*cam.zoom,h:this.size*32*cam.zoom};
+    return sp?{x:s.x-(sp.ox||0)*u,y:s.y-(sp.oy||0)*u,w:sp.width*u,h:sp.height*u}:{x:s.x,y:s.y,w:this.size*32*cam.zoom,h:this.size*32*cam.zoom};
   }
   // Borde superior del sprite en coordenadas de mundo (para la oclusión de unidades aliadas)
   get spriteTopY(){const sp=this.spriteKey;return sp?this.y-(sp.oy||0)*2:this.y;}
@@ -4171,9 +4208,10 @@ class EnemyAI{
     if(!this.canAfford(info.cost))return;
     const town=this.game.buildings.find(b=>!b.dead&&b.owner===this.owner&&b.type===BLD.TOWN);
     if(!town)return;
-    for(let attempt=0;attempt<10;attempt++){
+    // Los edificios grandes necesitan más hueco: más intentos y radio según su tamaño
+    for(let attempt=0;attempt<30;attempt++){
       const ang=Utils.rand(0,Math.PI*2);
-      const r=Utils.rand(4,8);
+      const r=Utils.rand(2+info.size,6+info.size);
       const tx=Math.floor(town.tileX+Math.cos(ang)*r);
       const ty=Math.floor(town.tileY+Math.sin(ang)*r);
       if(this.game.canBuildAt(tx,ty,info.size,this.owner)){
@@ -4519,8 +4557,7 @@ class UIManager{
         if(first instanceof Unit)Sprites.drawFit(pc.getContext('2d'),first.portraitKey,64);
         else if(isRes)Sprites.drawFit(pc.getContext('2d'),first.spriteKey,64);
         else{
-          const c=Sprites.make(48,48);Sprites.drawBuilding(c.ctx,first.type,Sprites.civs[first.civName],1);
-          Sprites.drawFit(pc.getContext('2d'),c.c,64);
+          Sprites.drawFit(pc.getContext('2d'),Sprites.get('bld:'+first.type+','+first.civName),64);
         }
       }
       this.updateActions(first);
@@ -5917,7 +5954,7 @@ class Game{
   saveGame(){
     try{
       const data={
-        version:1,elapsed:this.elapsed,seed:this.map.seed,
+        version:2,elapsed:this.elapsed,seed:this.map.seed,
         config:this.config,
         player:{resources:this.player.resources,pop:this.player.pop,popCap:this.player.popCap,
           age:this.player.age,techs:this.player.techs,stats:this.player.stats,
@@ -5960,6 +5997,7 @@ class Game{
       const raw=localStorage.getItem('pixel_empires_save');
       if(!raw){this.notify('No hay partida guardada','warn');return false;}
       const data=JSON.parse(raw);
+      if(data.version!==2){this.notify('La partida guardada es de una versión anterior: empieza una nueva','warn');return false;}
       this.config=data.config;
       this.map=new TileMap(data.map.w,data.map.h,data.seed);
       this.map.tiles=new Uint8Array(data.map.tiles);
@@ -6364,7 +6402,7 @@ class Game{
       const bw=e.w;
       const tall=!!e.tall;
       // Obstáculo alto que oculta a un aliado → se vuelve semitransparente
-      const dim=tall&&allies.some(u=>u.x+24>e.x&&u.x+8<e.x+bw&&u.y+32<e.baseY&&u.y+32>e.y+4);
+      const dim=tall&&allies.some(u=>u.x+24>e.x&&u.x+8<e.x+bw+16&&u.y+32<e.baseY&&u.y+32>(e.spriteTopY!==undefined?e.spriteTopY:e.y)+4);
       if(sel.has(e))this.renderSelectionRing(ctx,cam,e);
       // Objetivo bajo el cursor: contorno luminoso (blanco / rojo / dorado)
       if(e===hover&&!dim)this.renderHoverOutline(ctx,cam,e);
@@ -6428,16 +6466,16 @@ class Game{
     // Contorno de 1 px de pantalla: silueta en 8 direcciones y luego se vacía el
     // interior (el sprite real se redibuja justo encima, antes de cualquier otra cosa)
     const sil=Sprites.sil(sprite,color),z=cam.zoom;
-    const s=cam.worldToScreen(e.x,e.y),sz=(e instanceof Building?e.size*32:32)*z;
-    const u=sz/sprite.width;   // px de pantalla por píxel de sprite (la silueta tiene 1 px de margen)
-    const X=s.x-u,Y=s.y-u,W=sz+2*u,H=sz+2*u;
+    const R=e instanceof Building?e.spriteRect(cam):((s)=>({x:s.x,y:s.y,w:32*z,h:32*z}))(cam.worldToScreen(e.x,e.y));
+    const u=e instanceof Building?2*z:32*z/sprite.width;   // px de pantalla por píxel de sprite (la silueta tiene 1 px de margen)
+    const X=R.x-u,Y=R.y-u,W=R.w+2*u,H=R.h+2*u;
     ctx.globalAlpha=0.9;
     ctx.drawImage(sil,X-1,Y,W,H);ctx.drawImage(sil,X+1,Y,W,H);
     ctx.drawImage(sil,X,Y-1,W,H);ctx.drawImage(sil,X,Y+1,W,H);
     ctx.drawImage(sil,X-1,Y-1,W,H);ctx.drawImage(sil,X+1,Y-1,W,H);
     ctx.drawImage(sil,X-1,Y+1,W,H);ctx.drawImage(sil,X+1,Y+1,W,H);
     ctx.globalAlpha=1;ctx.globalCompositeOperation='destination-out';
-    ctx.drawImage(sprite,s.x,s.y,sz,sz);
+    ctx.drawImage(sprite,R.x,R.y,R.w,R.h);
     ctx.globalCompositeOperation='source-over';
   }
   // Caja de selección: línea discontinua animada, esquinas marcadas y contador
@@ -6506,7 +6544,7 @@ class Game{
   // Entidades visibles (recursos, unidades, edificios) ordenadas por Y base
   collectDrawables(cam){
     const v=cam.visibleTiles,list=[],allies=[];
-    const L=(v.x0-1)*32,R=(v.x1+1)*32,T=(v.y0-1)*32,B=(v.y1+1)*32;
+    const L=(v.x0-3)*32,R=(v.x1+2)*32,T=(v.y0-4)*32,B=(v.y1+1)*32;   // sprites de edificios altos
     const on=e=>e.x<R&&e.x+e.w>L&&e.y<B&&e.y+e.h>T;
     for(const r of this.resources){
       if(!r.dead&&on(r)&&this.fog.isExplored(r.tileX,r.tileY))list.push(r);
@@ -6802,9 +6840,10 @@ class Game{
         if(b.dead||b.buildProgress<1||!Sprites.hasWindows(b.type))continue;
         if(b.owner==='enemy'&&!this.fog.isVisible(b.tileX,b.tileY))continue;
         if(b.tileX<vis.x0-1||b.tileX>vis.x1+1||b.tileY<vis.y0-1||b.tileY>vis.y1+1)continue;
-        const s=cam.worldToScreen(b.x,b.y),sz=b.size*32*cam.zoom;
+        const R=b.spriteRect(cam),lit=Sprites.lit(b.type);
+        if(!lit)continue;
         ctx.globalAlpha=night*(0.88+0.08*Math.sin(t*3+b.id));
-        ctx.drawImage(Sprites.lit(b.type),Math.round(s.x),Math.round(s.y),Math.round(sz),Math.round(sz));
+        ctx.drawImage(lit,Math.round(R.x),Math.round(R.y),Math.round(R.w),Math.round(R.h));
       }
     }
     // Fuentes de luz: halo esférico + charco elíptico en el suelo, por tipo de luz
@@ -6973,7 +7012,7 @@ class Game{
     }
   }
 
-  // ---------- Superposiciones del mundo ----------
+// ---------- Superposiciones del mundo ----------
   // Anillo de selección pulsante bajo la entidad (antes del sprite)
   renderSelectionRing(ctx,cam,e){
     const s=cam.worldToScreen(e.x,e.y),z=(e.size||1)*32*cam.zoom;
@@ -7091,7 +7130,8 @@ class Game{
     }
     ctx.stroke();
     const sp=Sprites.get('bld:'+type+','+this.player.civName+',nf');
-    if(sp){ctx.globalAlpha=valid?0.6:0.35;ctx.drawImage(sp,X,Y,W,W);ctx.globalAlpha=1;}
+    // El sprite se ancla a la base de la huella (ox/oy: del borde del sprite a la esquina de la huella)
+    if(sp){const u=ts/16;ctx.globalAlpha=valid?0.6:0.35;ctx.drawImage(sp,X-(sp.ox||0)*u,Y-(sp.oy||0)*u,sp.width*u,sp.height*u);ctx.globalAlpha=1;}
   }
 }
 </script>
